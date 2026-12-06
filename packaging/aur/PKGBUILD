@@ -1,0 +1,28 @@
+# Maintainer: gaster4432
+pkgname=uno-club
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native C++ online UNO with WebRTC voice and Steam Deck controller support'
+arch=('x86_64')
+url='https://github.com/gaster4432/uno-club'
+license=('MIT')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'libglvnd' 'libpulse' 'libx11' 'libxcursor' 'libxi' 'libxinerama' 'libxkbcommon' 'libxrandr' 'openssl')
+makedepends=('base-devel' 'cmake' 'git' 'libpulse' 'libx11' 'libxcursor' 'libxi' 'libxinerama' 'libxkbcommon' 'libxrandr' 'ninja' 'openssl')
+backup=('etc/uno-club/uno.ini')
+source=("uno-club::git+https://github.com/gaster4432/uno-club.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S "$srcdir/uno-club" -B "$srcdir/uno-club/build-aur" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_SYSCONFDIR=/etc \
+    -DUNO_BUILD_CLIENT=ON \
+    -DBUILD_TESTING=OFF
+  cmake --build "$srcdir/uno-club/build-aur" --parallel
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/uno-club/build-aur"
+  ln -sf uno_club "$pkgdir/usr/bin/uno-club"
+}

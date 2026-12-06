@@ -1,0 +1,603 @@
+#include "match_client.h"
+#include "svg_loader.h"
+#include "uno.h"
+
+#include "raylib.h"
+#include "nlohmann/json.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+using nlohmann::json;
+using UNO::Game::Card;
+
+const Color kBackground{16, 22, 17, 255};
+const Color kPanel{24, 34, 26, 255};
+const Color kFelt{31, 69, 45, 255};
+const Color kLime{216, 243, 106, 255};
+const Color kMuted{157, 171, 153, 255};
+const Color kRed{233, 89, 84, 255};
+const Color kYellow{239, 201, 78, 255};
+const Color kGreen{83, 163, 108, 255};
+const Color kBlue{86, 136, 220, 255};
+const std::array<Color, 4> kColors{kRed, kYellow, kGreen, kBlue};
+const std::array<const char *, 16> kLabels{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "SKIP", "REV", "+2", "WILD", "+4", ""};
+
+enum class Screen { Lobby, Queue, Game };
+
+std::string assetPath(const char *file) {
+    const auto executableAsset = std::filesystem::path(GetApplicationDirectory()) / "assets" / file;
+    if (std::filesystem::exists(executableAsset)) return executableAsset.string();
+#ifdef _WIN32
+    return executableAsset.string();
+#else
+    return (std::filesystem::path(UNO_INSTALL_DATADIR) / "assets" / file).string();
+#endif
+}
+
+std::string trimmed(std::string value) {
+    const auto first = std::find_if_not(value.begin(), value.end(), [](unsigned char ch) { return std::isspace(ch); });
+    const auto last = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char ch) { return std::isspace(ch); }).base();
+    if (first >= last) return {};
+    return std::string(first, last);
+}
+
+std::string workerUrlFromIni(const std::filesystem::path &iniPath) {
+    std::ifstream ini(iniPath);
+    std::string section;
+    std::string line;
+    while (std::getline(ini, line)) {
+        line = trimmed(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = trimmed(line.substr(1, line.size() - 2));
+            std::transform(section.begin(), section.end(), section.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            continue;
+        }
+        const auto equals = line.find('=');
+        if (equals == std::string::npos) continue;
+        std::string key = trimmed(line.substr(0, equals));
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (section == "network" && key == "worker_url") return trimmed(line.substr(equals + 1));
+    }
+    return {};
+}
+
+std::string configuredWorkerUrl() {
+    const std::string fallback = "wss://uno-club-matchmaker.archlinuxkid99.workers.dev/match";
+    std::vector<std::filesystem::path> candidates;
+#ifdef _WIN32
+    if (const char *appData = std::getenv("APPDATA"))
+        candidates.emplace_back(std::filesystem::path(appData) / "UNO Club" / "uno.ini");
+#else
+    if (const char *home = std::getenv("HOME"))
+        candidates.emplace_back(std::filesystem::path(home) / ".config" / "uno-club" / "uno.ini");
+#endif
+    candidates.emplace_back(std::filesystem::path(GetApplicationDirectory()) / "uno.ini");
+#ifndef _WIN32
+    candidates.emplace_back(std::filesystem::path(UNO_INSTALL_SYSCONFDIR) / "uno-club" / "uno.ini");
+#endif
+    for (const auto &candidate : candidates) {
+        const std::string value = workerUrlFromIni(candidate);
+        if (!value.empty()) return value;
+    }
+    return fallback;
+}
+
+void text(Font font, const std::string &value, float x, float y, float size, Color color, float spacing = 0.5f) {
+    DrawTextEx(font, value.c_str(), {x, y}, size, spacing, color);
+}
+
+void centeredText(Font font, const std::string &value, float centerX, float y, float size, Color color, float spacing = 0.5f) {
+    const Vector2 bounds = MeasureTextEx(font, value.c_str(), size, spacing);
+    text(font, value, centerX - bounds.x / 2.0f, y, size, color, spacing);
+}
+
+bool button(Font font, Rectangle rect, const char *label, bool primary, bool enabled = true) {
+    const Vector2 mouse = GetMousePosition();
+    const bool hover = enabled && CheckCollisionPointRec(mouse, rect);
+    Color fill = primary ? kLime : Color{245, 248, 236, 22};
+    Color outline = primary ? kLime : Color{236, 244, 224, 52};
+    if (!enabled) fill = Fade(fill, 0.35f);
+    else if (hover) fill = primary ? Color{229, 250, 145, 255} : Color{245, 248, 236, 40};
+    DrawRectangleRounded(rect, 0.2f, 8, fill);
+    if (!primary) DrawRectangleRoundedLinesEx(rect, 0.2f, 8, 1.0f, outline);
+    const Color labelColor = primary ? Color{24, 33, 20, 255} : WHITE;
+    centeredText(font, label, rect.x + rect.width * 0.5f, rect.y + rect.height * 0.5f - 10.0f, 17.0f, enabled ? labelColor : Fade(labelColor, 0.4f));
+    return hover && enabled && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+int cardValue(const Card &card) { return static_cast<int>(card.mText); }
+int cardColor(const Card &card) { return static_cast<int>(card.mColor); }
+
+void drawCard(Font font, Rectangle rect, const Card &card, bool selected, int activeColor = -1) {
+    const float radius = 0.13f;
+    const int value = std::clamp(cardValue(card), 0, 15);
+    const int color = cardColor(card);
+    const bool wild = color == 4;
+    Color face = wild ? Color{32, 35, 38, 255} : kColors[std::clamp(color, 0, 3)];
+    if (selected) {
+        DrawRectangleRounded({rect.x - 3, rect.y - 3, rect.width + 6, rect.height + 6}, radius, 10, kLime);
+        rect.x -= 1; rect.y -= 2;
+    }
+    DrawRectangleRounded({rect.x + 3, rect.y + 5, rect.width, rect.height}, radius, 10, Color{0, 0, 0, 80});
+    DrawRectangleRounded(rect, radius, 10, Color{248, 246, 232, 255});
+    const Rectangle inner{rect.x + 4, rect.y + 4, rect.width - 8, rect.height - 8};
+    DrawRectangleRounded(inner, radius, 10, face);
+    if (wild) {
+        const float barW = inner.width * 0.29f;
+        for (int i = 0; i < 4; ++i) {
+            DrawRectangleRec({inner.x + i * barW, inner.y + inner.height * 0.80f, barW + 1, inner.height * 0.20f}, kColors[i]);
+        }
+        if (activeColor >= 0 && activeColor < 4) {
+            DrawCircleV({rect.x + rect.width - 10, rect.y + 11}, std::max(3.0f, rect.width * 0.055f), kColors[activeColor]);
+        }
+    }
+    DrawEllipse(static_cast<int>(rect.x + rect.width * 0.50f), static_cast<int>(rect.y + rect.height * 0.51f), rect.width * 0.35f, rect.height * 0.31f, Fade(WHITE, 0.88f));
+    DrawEllipse(static_cast<int>(rect.x + rect.width * 0.50f), static_cast<int>(rect.y + rect.height * 0.51f), rect.width * 0.33f, rect.height * 0.29f, wild ? face : face);
+    const std::string symbol = kLabels[value];
+    const float symbolSize = value >= 10 ? std::max(12.0f, rect.width * 0.22f) : rect.width * 0.46f;
+    centeredText(font, symbol, rect.x + rect.width * 0.5f, rect.y + rect.height * 0.43f, symbolSize, WHITE, 0.0f);
+    text(font, symbol, rect.x + 7, rect.y + 5, std::max(8.0f, rect.width * 0.15f), WHITE, 0.0f);
+    text(font, symbol, rect.x + rect.width - std::max(24.0f, rect.width * 0.33f), rect.y + rect.height - 23, std::max(8.0f, rect.width * 0.15f), WHITE, 0.0f);
+    if (selected) DrawRectangleRoundedLinesEx({rect.x - 1, rect.y - 1, rect.width + 2, rect.height + 2}, radius, 10, 2.0f, kLime);
+}
+
+void drawCardBack(Rectangle rect, bool small = false) {
+    DrawRectangleRounded({rect.x + 2, rect.y + 3, rect.width, rect.height}, 0.14f, 8, Color{0, 0, 0, 75});
+    DrawRectangleRounded(rect, 0.14f, 8, Color{240, 240, 221, 255});
+    const Rectangle inset{rect.x + 4, rect.y + 4, rect.width - 8, rect.height - 8};
+    DrawRectangleRounded(inset, 0.14f, 8, Color{37, 48, 113, 255});
+    DrawRectangleRoundedLinesEx({inset.x + 3, inset.y + 3, inset.width - 6, inset.height - 6}, 0.14f, 8, 1.0f, Fade(WHITE, 0.42f));
+    if (!small) {
+        DrawEllipse(static_cast<int>(rect.x + rect.width * .5f), static_cast<int>(rect.y + rect.height * .5f), rect.width * .34f, rect.height * .25f, Color{235, 70, 65, 255});
+        DrawText("UNO", static_cast<int>(rect.x + rect.width * .22f), static_cast<int>(rect.y + rect.height * .42f), static_cast<int>(rect.width * .3f), WHITE);
+    }
+}
+
+void drawBackground() {
+    const int w = GetScreenWidth(), h = GetScreenHeight();
+    ClearBackground(kBackground);
+    DrawCircleGradient(w * 0.77f, h * 0.18f, h * 0.48f, Fade(Color{110, 150, 70, 255}, 0.08f), Fade(kBackground, 0.0f));
+    for (int i = 0; i < 7; ++i) {
+        DrawCircleLines(w - i * 95, 50 + i * 26, 110 + i * 18, Fade(WHITE, 0.025f));
+    }
+}
+
+void drawBrand(Font font, Texture2D mic, Texture2D micOff, bool muted, int width, const char *onlineLabel) {
+    DrawCircle(62, 47, 17, kLime);
+    centeredText(font, "U", 62, 34, 22, Color{23, 31, 20, 255});
+    text(font, "UNO", 88, 34, 19, WHITE, 1.5f);
+    text(font, "CLUB", 137, 36, 12, kMuted, 1.2f);
+    DrawCircle(width - 147, 46, 4, Color{164, 222, 113, 255});
+    text(font, onlineLabel, width - 134, 39, 10, kMuted, 1.0f);
+    const Rectangle micRect{static_cast<float>(width - 51), 29, 34, 34};
+    DrawCircleLines(static_cast<int>(micRect.x + 17), static_cast<int>(micRect.y + 17), 17, Fade(WHITE, 0.20f));
+    const Texture2D icon = muted && micOff.id ? micOff : mic;
+    if (icon.id) {
+        const Color tint = muted ? kMuted : kLime;
+        DrawTexturePro(icon, {0, 0, static_cast<float>(icon.width), static_cast<float>(icon.height)},
+            {micRect.x + 8, micRect.y + 8, 18, 18}, {0, 0}, 0, tint);
+    } else {
+        text(font, muted ? "M" : "V", micRect.x + 11, micRect.y + 8, 13, muted ? kMuted : kLime);
+    }
+}
+
+void drawColorPicker(Font font, int selected, int width, int height) {
+    DrawRectangle(0, 0, width, height, Fade(BLACK, 0.72f));
+    Rectangle panel{width * .5f - 220, height * .5f - 142, 440, 284};
+    DrawRectangleRounded(panel, .08f, 12, kPanel);
+    DrawRectangleRoundedLinesEx(panel, .08f, 12, 1.2f, Fade(WHITE, .18f));
+    text(font, "WILD CARD", panel.x + 34, panel.y + 28, 11, kLime, 1.4f);
+    text(font, "Pick the next color", panel.x + 34, panel.y + 58, 25, WHITE, -.2f);
+    const std::array<const char *, 4> names{"RED", "YELLOW", "GREEN", "BLUE"};
+    for (int i = 0; i < 4; ++i) {
+        Rectangle r{panel.x + 37 + i * 91.0f, panel.y + 123, 67, 67};
+        DrawCircle(static_cast<int>(r.x + 34), static_cast<int>(r.y + 34), 33, selected == i ? WHITE : Fade(WHITE, .14f));
+        DrawCircle(static_cast<int>(r.x + 34), static_cast<int>(r.y + 34), 28, kColors[i]);
+        centeredText(font, names[i], r.x + 34, r.y + 76, 9, selected == i ? WHITE : kMuted, 0.7f);
+    }
+    centeredText(font, "← → choose     A / ENTER confirm     B cancel", width * .5f, panel.y + 242, 10, kMuted, .3f);
+}
+
+void applyRemoteAction(uno::Game &game, const json &action) {
+    const std::string kind = action.value("kind", "");
+    const int player = action.value("player", -1);
+    bool ok = false;
+    if (kind == "play") ok = game.play(player, action.value("index", -1), action.value("color", 0));
+    else if (kind == "draw") ok = game.draw(player);
+    else if (kind == "pass") ok = game.pass(player);
+    else if (kind == "uno") ok = game.callUno(player);
+    if (!ok) std::cerr << "Ignored invalid peer action: " << action.dump() << '\n';
+}
+}
+
+int main(int argc, char **argv) {
+    std::string workerUrl = configuredWorkerUrl();
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--worker" && i + 1 < argc) workerUrl = argv[++i];
+        else if (arg == "--help" || arg == "-h") {
+            std::cout << "UNO Club native client\n  --worker ws[s]://host/match  override the worker URL from uno.ini\n";
+            return 0;
+        }
+    }
+
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
+    InitWindow(1280, 800, "UNO CLUB · play together");
+    SetTargetFPS(60);
+    SetExitKey(KEY_NULL);
+    Font font = GetFontDefault();
+    bool ownsFont = false;
+    const std::string fontFile = assetPath("SpaceGrotesk-wght.ttf");
+    if (FileExists(fontFile.c_str())) {
+        Font loaded = LoadFontEx(fontFile.c_str(), 64, nullptr, 0);
+        if (loaded.texture.id) { font = loaded; ownsFont = true; }
+    }
+    Texture2D micIcon = loadSvgTexture(assetPath("mic.svg"), 64);
+    Texture2D micOffIcon = loadSvgTexture(assetPath("mic-off.svg"), 64);
+
+    uno::Game game;
+    VoiceChat voice;
+    MatchClient match(voice);
+    Screen screen = Screen::Lobby;
+    std::string playerName = "Player";
+    std::string status = "Two seats. Shuffle up.";
+    std::string opponentName = "Opponent";
+    bool gameStarted = false;
+    bool wildPicker = false;
+    int wildSelected = 0;
+    int selectedCard = 0;
+    float controllerRepeat = 0.0f;
+    float toastTime = 0.0f;
+    std::string toast;
+    bool micMuted = false;
+
+    auto showToast = [&](const std::string &value) { toast = value; toastTime = 2.3f; };
+    auto submitAction = [&](const json &action) {
+        const std::string kind = action.value("kind", "");
+        bool ok = false;
+        if (kind == "play") ok = game.play(action.value("player", -1), action.value("index", -1), action.value("color", 0));
+        else if (kind == "draw") ok = game.draw(action.value("player", -1));
+        else if (kind == "pass") ok = game.pass(action.value("player", -1));
+        else if (kind == "uno") ok = game.callUno(action.value("player", -1));
+        if (!ok) { showToast("That move is not legal right now."); return; }
+        match.sendGame({{"type", "action"}, {"action", action}});
+    };
+    auto startSearch = [&]() {
+        match.leave();
+        micMuted = false;
+        voice.start();
+        match.connect(workerUrl, playerName);
+        screen = Screen::Queue;
+        status = "Connecting to matchmaking…";
+    };
+    auto cancelSearch = [&]() {
+        match.leave();
+        gameStarted = false;
+        screen = Screen::Lobby;
+        status = "Search cancelled.";
+    };
+    auto leaveMatch = [&]() {
+        match.leave();
+        gameStarted = false;
+        wildPicker = false;
+        screen = Screen::Lobby;
+        status = "Two seats. Shuffle up.";
+    };
+
+    while (!WindowShouldClose()) {
+        const float dt = GetFrameTime();
+        match.update();
+        match.tickVoice();
+        if (toastTime > 0) toastTime -= dt;
+
+        if (match.matched() && screen != Screen::Game) {
+            screen = Screen::Game;
+            opponentName = match.opponentName();
+            status = "Opponent found · setting up the peer connection";
+        }
+        if (match.queued() && screen == Screen::Queue) status = match.status();
+        if (match.matched() && !gameStarted && match.channelOpen() && match.host()) {
+            std::random_device random;
+            const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
+            game.start(seed);
+            gameStarted = true;
+            match.sendGame({{"type", "start"}, {"seed", seed}});
+        }
+        for (const auto &message : match.takeGameMessages()) {
+            const std::string type = message.value("type", "");
+            if (type == "start" && match.player() == 1 && !gameStarted) {
+                game.start(message.value("seed", 0u));
+                gameStarted = true;
+            } else if (type == "action" && message.contains("action") && gameStarted) {
+                applyRemoteAction(game, message["action"]);
+            }
+        }
+        if (match.matched() && match.peerConnected() && !gameStarted) status = "Peer connected · waiting for the game table";
+        if (screen == Screen::Game && !match.matched()) {
+            screen = Screen::Lobby;
+            gameStarted = false;
+            status = match.status();
+        }
+
+        const int sw = GetScreenWidth(), sh = GetScreenHeight();
+        const bool gamepad = IsGamepadAvailable(0);
+        const bool aPressed = gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+        const bool bPressed = gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
+        const bool xPressed = gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
+        const bool yPressed = gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_UP);
+        const bool leftPressed = IsKeyPressed(KEY_LEFT) || (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_LEFT));
+        const bool rightPressed = IsKeyPressed(KEY_RIGHT) || (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_RIGHT));
+        const bool confirmPressed = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || aPressed;
+        const bool escapePressed = IsKeyPressed(KEY_ESCAPE);
+        const bool cancelPressed = escapePressed || bPressed;
+
+        if (screen == Screen::Lobby) {
+            if (IsKeyPressed(KEY_BACKSPACE) && !playerName.empty()) playerName.pop_back();
+            int character = GetCharPressed();
+            while (character > 0) {
+                if (character >= 32 && character <= 126 && playerName.size() < 18) playerName.push_back(static_cast<char>(character));
+                character = GetCharPressed();
+            }
+            if (confirmPressed || IsKeyPressed(KEY_SPACE)) startSearch();
+        } else if (screen == Screen::Queue) {
+            if (cancelPressed) cancelSearch();
+        } else if (screen == Screen::Game && gameStarted) {
+            const auto view = game.snapshot(match.player());
+            if (wildPicker) {
+                if (leftPressed) wildSelected = (wildSelected + 3) % 4;
+                if (rightPressed) wildSelected = (wildSelected + 1) % 4;
+                if (cancelPressed) wildPicker = false;
+                if (confirmPressed) {
+                    submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}});
+                    wildPicker = false;
+                }
+            } else if (!view.gameOver) {
+                if (leftPressed && !view.hand.empty()) selectedCard = (selectedCard - 1 + static_cast<int>(view.hand.size())) % static_cast<int>(view.hand.size());
+                if (rightPressed && !view.hand.empty()) selectedCard = (selectedCard + 1) % static_cast<int>(view.hand.size());
+                if ((aPressed || IsKeyPressed(KEY_ENTER)) && view.currentPlayer == match.player() && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
+                    const Card &card = view.hand[selectedCard];
+                    if (card.mColor == UNO::Game::CardColor::BLACK) wildPicker = true;
+                    else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
+                }
+                if ((bPressed || IsKeyPressed(KEY_SPACE)) && view.currentPlayer == match.player()) {
+                    if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", match.player()}});
+                    else submitAction({{"kind", "draw"}, {"player", match.player()}});
+                }
+                if ((xPressed || IsKeyPressed(KEY_U)) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", match.player()}});
+                if (yPressed || IsKeyPressed(KEY_M)) {
+                    micMuted = !micMuted;
+                    match.setMuted(micMuted);
+                    showToast(micMuted ? "Microphone muted" : "Microphone live");
+                }
+            }
+            if (escapePressed) leaveMatch();
+            if (gamepad) {
+                const float axis = GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_X);
+                const int dir = axis > .65f ? 1 : axis < -.65f ? -1 : 0;
+                if (dir && controllerRepeat <= 0 && !wildPicker && !view.hand.empty()) {
+                    selectedCard = (selectedCard + dir + static_cast<int>(view.hand.size())) % static_cast<int>(view.hand.size());
+                    controllerRepeat = .18f;
+                }
+                controllerRepeat -= dt;
+            }
+            const Vector2 mouse = GetMousePosition();
+            if (wildPicker && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                for (int color = 0; color < 4; ++color) {
+                    Rectangle choice{sw * .5f - 183 + color * 91.0f, sh * .5f - 19, 67, 67};
+                    if (CheckCollisionPointRec(mouse, choice)) {
+                        wildSelected = color;
+                        submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}});
+                        wildPicker = false;
+                        break;
+                    }
+                }
+            } else if (view.currentPlayer == match.player() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                const float left = 44.0f;
+                const float available = sw - left * 2;
+                const float cardW = std::min(86.0f, view.hand.size() > 0 ? available / std::min<std::size_t>(view.hand.size(), 6) : 86.0f);
+                const float cardH = cardW * 1.43f;
+                const float maxOverlap = cardW - 25.0f;
+                const float gap = view.hand.size() > 1 ? std::min(maxOverlap, (available - cardW) / (view.hand.size() - 1)) : 0.0f;
+                const float total = cardW + gap * (view.hand.size() > 0 ? view.hand.size() - 1 : 0);
+                const float startX = (sw - total) * .5f;
+                const float y = sh - cardH - 31.0f;
+                for (int i = static_cast<int>(view.hand.size()) - 1; i >= 0; --i) {
+                    Rectangle r{startX + i * gap, y, cardW, cardH};
+                    if (CheckCollisionPointRec(mouse, r)) {
+                        selectedCard = i;
+                        const Card &card = view.hand[i];
+                        if (card.mColor == UNO::Game::CardColor::BLACK) wildPicker = true;
+                        else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
+                        break;
+                    }
+                }
+                Rectangle drawRect{sw - 190.0f, sh - cardH - 90.0f, 146, 44};
+                if (CheckCollisionPointRec(mouse, drawRect) && view.currentPlayer == match.player()) {
+                    if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", match.player()}});
+                    else submitAction({{"kind", "draw"}, {"player", match.player()}});
+                }
+                Rectangle unoRect{sw - 354.0f, sh - cardH - 90.0f, 146, 44};
+                if (CheckCollisionPointRec(mouse, unoRect) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", match.player()}});
+                Rectangle leaveRect{sw - 142.0f, 24.0f, 112.0f, 34.0f};
+                if (CheckCollisionPointRec(mouse, leaveRect)) leaveMatch();
+                Rectangle micRect{sw - 51.0f, 29.0f, 34.0f, 34.0f};
+                if (CheckCollisionPointRec(mouse, micRect)) {
+                    micMuted = !micMuted;
+                    match.setMuted(micMuted);
+                }
+            }
+        }
+
+        BeginDrawing();
+        drawBackground();
+        const char *onlineLabel = screen == Screen::Lobby ? "TABLE OPEN" : screen == Screen::Queue ? "SEARCHING" : "IN A MATCH";
+        drawBrand(font, micIcon, micOffIcon, micMuted || !match.voiceAvailable(), sw, onlineLabel);
+
+        if (screen == Screen::Lobby) {
+            const float top = sh > 720 ? 190.0f : 125.0f;
+            text(font, "✦  YOUR NEXT FAVORITE TABLE", 74, top, 11, kMuted, 1.2f);
+            text(font, "One more", 70, top + 44, std::min(93.0f, sw * .085f), WHITE, -4.0f);
+            text(font, "round?", 70, top + 130, std::min(93.0f, sw * .085f), kLime, -4.0f);
+            text(font, "A quick game, a little friendly chaos, and", 76, top + 246, 16, kMuted);
+            text(font, "your people right there at the table.", 76, top + 271, 16, kMuted);
+            text(font, "YOUR TABLE NAME", 78, top + 330, 10, kMuted, 1.1f);
+            Rectangle nameRect{74, top + 352, std::min(360.0f, sw * .31f), 48};
+            DrawRectangleRounded(nameRect, .13f, 8, Color{255, 255, 255, 12});
+            DrawRectangleRoundedLinesEx(nameRect, .13f, 8, 1, Fade(WHITE, .15f));
+            text(font, playerName + (static_cast<int>(GetTime() * 2) % 2 ? "▏" : ""), nameRect.x + 15, nameRect.y + 13, 17, WHITE);
+            Rectangle startRect{nameRect.x, nameRect.y + 62, nameRect.width, 54};
+            if (button(font, startRect, "Find a table     ↗", true) || IsKeyPressed(KEY_SPACE)) startSearch();
+            text(font, status, nameRect.x, startRect.y + 65, 12, kMuted);
+            text(font, "A  SELECT     B  BACK      ·      CONTROLLER READY", 76, sh - 56.0f, 10, kMuted, .8f);
+
+            const float artX = sw * .57f, artY = top - 8, artW = sw * .36f, artH = std::min(470.0f, sh * .66f);
+            Rectangle art{artX, artY, artW, artH};
+            DrawRectangleRounded(art, .06f, 12, Color{38, 57, 42, 255});
+            DrawRectangleRoundedLinesEx(art, .06f, 12, 1, Fade(WHITE, .10f));
+            for (int i = 0; i < 3; ++i) DrawEllipseLines(artX + artW * .52f, artY + artH * .46f, artW * (.25f + i * .12f), artH * (.23f + i * .11f), Fade(WHITE, .08f));
+            Card artCards[4] = {Card(UNO::Game::CardColor::RED, UNO::Game::CardText::FIVE), Card(UNO::Game::CardColor::YELLOW, UNO::Game::CardText::REVERSE), Card(UNO::Game::CardColor::GREEN, UNO::Game::CardText::TWO), Card(UNO::Game::CardColor::BLUE, UNO::Game::CardText::WILD)};
+            const float cw = std::min(108.0f, artW * .22f), ch = cw * 1.43f;
+            const float centerX = artX + artW * .5f, centerY = artY + artH * .48f;
+            const std::array<float, 4> angle{-18, -6, 8, 20};
+            for (int i = 0; i < 4; ++i) {
+                Rectangle card{centerX - cw * .5f + (i - 1.5f) * cw * .55f, centerY - ch * .5f + (i == 1 || i == 2 ? 9.0f : 0.0f), cw, ch};
+                DrawRectanglePro({card.x, card.y, card.width, card.height}, {0, 0}, angle[i], Fade(BLACK, .24f));
+                drawCard(font, card, artCards[i], false);
+            }
+            Rectangle tag{artX + 16, artY + artH * .22f, 142, 32};
+            DrawRectangleRounded(tag, .45f, 12, Fade(kPanel, .88f));
+            DrawCircle(tag.x + 17, tag.y + 16, 4, kRed);
+            text(font, "PLAY YOUR WAY", tag.x + 29, tag.y + 9, 9, WHITE, .7f);
+            tag.x = artX + artW - 128; tag.y = artY + artH * .68f; tag.width = 111;
+            DrawRectangleRounded(tag, .45f, 12, Fade(kPanel, .88f));
+            DrawCircle(tag.x + 15, tag.y + 16, 4, kYellow);
+            text(font, "VOICE ON", tag.x + 27, tag.y + 9, 9, WHITE, .7f);
+            text(font, "01 — 02", art.x + 16, art.y + art.height - 28, 9, kMuted, .8f);
+            text(font, "MAKE IT A GOOD ONE", art.x + art.width - 156, art.y + art.height - 28, 9, kMuted, .7f);
+        } else if (screen == Screen::Queue) {
+            centeredText(font, "Take a seat.", sw * .5f, sh * .31f, 57, WHITE, -1.5f);
+            centeredText(font, "We’re finding your second player.", sw * .5f, sh * .31f + 75, 17, kMuted);
+            DrawCircleLines(sw / 2, sh / 2 + 5, 48, Fade(kLime, .18f));
+            DrawCircleLines(sw / 2, sh / 2 + 5, 34, Fade(kLime, .35f));
+            DrawCircle(sw / 2, sh / 2 + 5, 8, kLime);
+            DrawCircle(sw / 2 - 60, sh / 2 + 5, 4, Fade(kLime, .45f));
+            DrawCircle(sw / 2 + 60, sh / 2 + 5, 4, Fade(kLime, .45f));
+            centeredText(font, status, sw * .5f, sh * .61f, 13, kMuted);
+            Rectangle cancel{sw * .5f - 100, sh * .73f, 200, 46};
+            if (button(font, cancel, "Cancel search", false) || cancelPressed) cancelSearch();
+        } else if (screen == Screen::Game) {
+            text(font, "THE TABLE IS YOURS", 56, 106, 10, kMuted, 1.3f);
+            text(font, "Make your move", 56, 127, 34, WHITE, -1.0f);
+            text(font, ".", 285, 127, 34, kLime, -1.0f);
+            Rectangle leave{sw - 147.0f, 28, 101, 34};
+            if (button(font, leave, "Leave table", false) || escapePressed) leaveMatch();
+
+            Rectangle table{43, 181, sw - 86.0f, sh - 228.0f};
+            DrawRectangleRounded(table, .04f, 12, kFelt);
+            DrawRectangleRoundedLinesEx(table, .04f, 12, 1, Fade(WHITE, .12f));
+            for (int i = 0; i < 6; ++i) DrawEllipseLines(sw * .5f, table.y + table.height * .47f, table.width * (.12f + i * .105f), table.height * (.13f + i * .095f), Fade(WHITE, .025f));
+
+            if (!gameStarted) {
+                centeredText(font, "Peer connection ready · waiting for the host to shuffle", sw * .5f, sh * .5f, 14, kMuted);
+            } else {
+                const auto view = game.snapshot(match.player());
+                text(font, opponentName, table.x + 26, table.y + 18, 14, WHITE);
+                text(font, std::to_string(view.opponentCards) + " cards", table.x + 26, table.y + 40, 10, kMuted);
+                if (view.opponentUno) text(font, "UNO!", table.x + 126, table.y + 20, 11, kYellow);
+                const int shown = std::min(view.opponentCards, 8);
+                for (int i = 0; i < shown; ++i) drawCardBack({table.x + table.width * .5f - shown * 15 + i * 17.0f, table.y + 17, 30, 42}, true);
+
+                const std::string turn = view.gameOver ? (view.winner == match.player() ? "YOU WIN THE ROUND" : "ROUND COMPLETE")
+                    : view.currentPlayer == match.player() ? (view.pendingDraw ? "STACK IT OR TAKE THE CARDS" : "YOUR TURN — MAKE IT COUNT")
+                    : (view.pendingDraw ? "STACK OR DRAW +" + std::to_string(view.pendingDraw) : "OPPONENT’S TURN");
+                centeredText(font, turn, sw * .5f, table.y + 88, 10, view.currentPlayer == match.player() ? kLime : kMuted, 1.0f);
+                DrawCircle(sw * .5f - 86, table.y + 170, 2, Fade(WHITE, .35f));
+                DrawCircle(sw * .5f + 86, table.y + 170, 2, Fade(WHITE, .35f));
+                drawCardBack({sw * .5f - 155, table.y + 132, 76, 110});
+                drawCard(font, {sw * .5f + 40, table.y + 125, 86, 123}, view.top, false, view.activeColor);
+                text(font, "DRAW", sw * .5f - 145, table.y + 248, 9, kMuted, .8f);
+                text(font, "ON THE TABLE", sw * .5f + 41, table.y + 260, 9, kMuted, .8f);
+
+                text(font, "COLOR IN PLAY", sw * .5f - 77, table.y + 285, 9, kMuted, .8f);
+                for (int i = 0; i < 4; ++i) {
+                    DrawCircle(sw * .5f + 31 + i * 20, table.y + 291, 5, i == view.activeColor ? kColors[i] : Fade(kColors[i], .3f));
+                    if (i == view.activeColor) DrawCircleLines(sw * .5f + 31 + i * 20, table.y + 291, 8, Fade(kColors[i], .65f));
+                }
+                std::string info;
+                if (view.gameOver) info = view.winner == match.player() ? "That was a good one. Shuffle up again?" : "Nice round. You’ll get them next time.";
+                else if (view.pendingDraw) info = "Take " + std::to_string(view.pendingDraw) + " cards or play a matching draw card.";
+                else if (view.drewThisTurn) info = "Card drawn. Play it if you can, or pass your turn.";
+                else info = view.currentPlayer == match.player() ? "Match the color or number. No mercy." : "Opponent is making a move…";
+                centeredText(font, info, sw * .5f, table.y + 314, 11, Color{221, 232, 216, 255});
+
+                const float cardW = std::min(84.0f, (sw - 100.0f) / std::max<std::size_t>(1, std::min<std::size_t>(view.hand.size(), 7)));
+                const float cardH = cardW * 1.43f;
+                const float available = sw - 98.0f;
+                const float gap = view.hand.size() > 1 ? std::min(cardW - 21.0f, (available - cardW) / (view.hand.size() - 1)) : 0.0f;
+                const float total = cardW + gap * (view.hand.size() > 0 ? view.hand.size() - 1 : 0);
+                const float startX = (sw - total) * .5f;
+                const float handY = sh - cardH - 31;
+                for (std::size_t i = 0; i < view.hand.size(); ++i) {
+                    Rectangle r{startX + i * gap, handY, cardW, cardH};
+                    const bool isSelected = static_cast<int>(i) == selectedCard;
+                    if (view.currentPlayer != match.player()) r.y += 8;
+                    else if (isSelected) r.y -= 13;
+                    drawCard(font, r, view.hand[i], isSelected && view.currentPlayer == match.player());
+                }
+                Rectangle unoRect{sw - 360.0f, handY - 55, 142, 40};
+                Rectangle actionRect{sw - 204.0f, handY - 55, 158, 40};
+                const bool canUno = view.hand.size() == 1 && !view.unoCalled && !view.gameOver;
+                if (button(font, unoRect, view.unoCalled ? "UNO CALLED" : "Call UNO!  X", false, canUno))
+                    submitAction({{"kind", "uno"}, {"player", match.player()}});
+                const std::string drawLabel = view.pendingDraw ? "Take +" + std::to_string(view.pendingDraw) : view.drewThisTurn ? "Pass turn  B" : "Draw card  B";
+                if (button(font, actionRect, drawLabel.c_str(), true, view.currentPlayer == match.player() && !view.gameOver && !view.drewThisTurn))
+                    submitAction({{"kind", "draw"}, {"player", match.player()}});
+                if (view.drewThisTurn && view.currentPlayer == match.player() && button(font, actionRect, "Pass turn  B", true, true))
+                    submitAction({{"kind", "pass"}, {"player", match.player()}});
+                text(font, "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC", 57, sh - 12, 9, kMuted, .6f);
+                if (view.gameOver) {
+                    Rectangle again{sw * .5f - 95, table.y + table.height * .47f, 190, 46};
+                    if (button(font, again, "Back to lobby", true) || confirmPressed) leaveMatch();
+                }
+            }
+            const std::string conn = match.peerConnected() ? "PEER-TO-PEER · ENCRYPTED" : match.status();
+            text(font, conn, 57, sh - 35, 9, kMuted, .6f);
+            if (match.remoteVoice()) {
+                DrawCircle(sw - 67, 46, 4, Color{164, 222, 113, 255});
+                text(font, "VOICE", sw - 56, 39, 9, kMuted, .8f);
+            }
+        }
+
+        if (toastTime > 0) {
+            const Vector2 size = MeasureTextEx(font, toast.c_str(), 13, .5f);
+            Rectangle box{sw * .5f - size.x * .5f - 18, sh - 74, size.x + 36, 40};
+            DrawRectangleRounded(box, .25f, 8, Color{231, 240, 218, 245});
+            text(font, toast, box.x + 18, box.y + 12, 13, Color{26, 34, 24, 255});
+        }
+        if (wildPicker) drawColorPicker(font, wildSelected, sw, sh);
+        if (screen != Screen::Game) {
+            text(font, "GOOD GAMES, GOOD COMPANY.", 58, sh - 22, 8, Color{105, 117, 101, 255}, .8f);
+            text(font, "UNO CLUB  ·  2026", sw - 172, sh - 22, 8, Color{105, 117, 101, 255}, .8f);
+        }
+        EndDrawing();
+    }
+
+    match.leave();
+    if (micIcon.id) UnloadTexture(micIcon);
+    if (micOffIcon.id) UnloadTexture(micOffIcon);
+    if (ownsFont) UnloadFont(font);
+    CloseWindow();
+    return 0;
+}

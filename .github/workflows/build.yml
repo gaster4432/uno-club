@@ -1,0 +1,66 @@
+name: Native builds
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: windows-x64
+            artifact: uno-club-windows-x64.zip
+          - os: ubuntu-24.04
+            name: linux-x64
+            artifact: uno-club-linux-x64.zip
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git ninja-build pkg-config libssl-dev libgl1-mesa-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libasound2-dev libpulse-dev
+
+      - name: Install OpenSSL for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: vcpkg install openssl:x64-windows
+
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DUNO_BUILD_CLIENT=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNO_BUILD_CLIENT=ON -DBUILD_TESTING=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Test rules engine
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path build/Release/uno_club.exe,build/Release/assets,build/Release/uno.ini -DestinationPath uno-club-windows-x64.zip
+
+      - name: Package Linux app
+        if: runner.os == 'Linux'
+        run: tar -czf uno-club-linux-x64.tar.gz -C build uno_club assets uno.ini
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uno-club-${{ matrix.name }}
+          path: ${{ matrix.artifact }}

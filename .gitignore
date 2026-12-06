@@ -1,0 +1,10 @@
+build/
+build-*/
+cmake-build-*/
+worker/node_modules/
+worker/.wrangler/
+worker/worker-configuration.d.ts
+*.obj
+*.pdb
+*.ilk
+*.log
