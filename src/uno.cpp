@@ -81,7 +81,6 @@ bool Game::play(int player, int handIndex, int chosenColor) {
     if (chosenColor < 0 || chosenColor > 3) return false;
     auto &hand = mHands[player];
     if (handIndex < 0 || handIndex >= static_cast<int>(hand.size())) return false;
-    if (mDrewThisTurn && handIndex != static_cast<int>(hand.size()) - 1) return false;
 
     const Card played = hand[handIndex];
     Card playableCheck = played;

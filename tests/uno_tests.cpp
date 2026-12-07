@@ -116,9 +116,8 @@ static void testCpuCompletesGame() {
                 assert(!before.unoCalled);
             } else if (action.kind == "play") {
                 assert(action.index >= 0 && action.index < static_cast<int>(before.hand.size()));
-                if (before.drewThisTurn) {
-                    assert(action.index == static_cast<int>(before.hand.size()) - 1);
-                }
+                Card candidate = before.hand[static_cast<std::size_t>(action.index)];
+                assert(candidate.CanBePlayedAfter(before.matchingCard));
             }
             assert(uno::applyCpuAction(game, action));
         }
@@ -128,11 +127,36 @@ static void testCpuCompletesGame() {
     }
 }
 
+static void testPlayHeldCardAfterDraw() {
+    bool playedHeldCard = false;
+    for (uint32_t seed = 0; seed < 1000 && !playedHeldCard; ++seed) {
+        Game game;
+        game.start(seed);
+        const int active = game.snapshot(0).currentPlayer;
+        if (!game.draw(active)) continue;
+        const auto afterDraw = game.snapshot(active);
+        assert(afterDraw.drewThisTurn);
+        const int lastIndex = static_cast<int>(afterDraw.hand.size()) - 1;
+        for (int i = 0; i < lastIndex; ++i) {
+            Card candidate = afterDraw.hand[static_cast<std::size_t>(i)];
+            if (!candidate.CanBePlayedAfter(afterDraw.matchingCard)) continue;
+            const int color = candidate.mColor == UNO::Game::CardColor::BLACK
+                ? 0
+                : static_cast<int>(candidate.mColor);
+            assert(game.play(active, i, color));
+            playedHeldCard = true;
+            break;
+        }
+    }
+    assert(playedHeldCard);
+}
+
 int main() {
     testDeterministicDeal();
     testTurnsAndDraw();
     testUnoCallOnlyOnOneCard();
     testReplayedActionsStayInLockstep();
     testCpuCompletesGame();
+    testPlayHeldCardAfterDraw();
     std::cout << "UNO C++ rules tests passed\n";
 }

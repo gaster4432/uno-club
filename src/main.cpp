@@ -431,6 +431,13 @@ int main(int argc, char **argv) {
             showToast("That move is not legal right now.");
             return false;
         }
+        {
+            const auto after = game.snapshot(action.value("player", -1));
+            if (!after.hand.empty()) {
+                const int lastIndex = static_cast<int>(after.hand.size()) - 1;
+                selectedCard = kind == "draw" ? lastIndex : std::clamp(selectedCard, 0, lastIndex);
+            }
+        }
         if (kind == "play") audio.cardPlaced();
         else if (kind == "draw") audio.cardSlid();
         else if (kind == "pass") audio.play("card-slide", 0.55f);
@@ -664,6 +671,10 @@ int main(int argc, char **argv) {
                 if (wildSelected < 0) wildSelected += 4;
                 audio.play("navigate", 0.5f);
             };
+            auto isPlayable = [&](const Card &card) {
+                Card candidate = card;
+                return candidate.CanBePlayedAfter(view.matchingCard);
+            };
             if (wildPicker) {
                 if (leftPressed) moveWild(-1);
                 if (rightPressed) moveWild(1);
@@ -680,7 +691,7 @@ int main(int argc, char **argv) {
                 if (rightPressed) moveSelected(1);
                 if ((aPressed || IsKeyPressed(KEY_ENTER)) && view.currentPlayer == viewerPlayer && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
                     const Card &card = view.hand[selectedCard];
-                    if (card.mColor == UNO::Game::CardColor::BLACK) {
+                    if (card.mColor == UNO::Game::CardColor::BLACK && isPlayable(card)) {
                         wildPicker = true;
                         audio.play("wild-open");
                     } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
@@ -716,21 +727,21 @@ int main(int argc, char **argv) {
                     }
                 }
             } else if (view.currentPlayer == viewerPlayer && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                const float left = 44.0f;
-                const float available = sw - left * 2;
-                const float cardW = std::min(86.0f, view.hand.size() > 0 ? available / std::min<std::size_t>(view.hand.size(), 6) : 86.0f);
+                // Match the drawn hand layout exactly so clicks land on the visible card.
+                const float cardW = std::min(84.0f, (sw - 100.0f) / std::max<std::size_t>(1, std::min<std::size_t>(view.hand.size(), 7)));
                 const float cardH = cardW * 1.43f;
-                const float maxOverlap = cardW - 25.0f;
-                const float gap = view.hand.size() > 1 ? std::min(maxOverlap, (available - cardW) / (view.hand.size() - 1)) : 0.0f;
+                const float available = sw - 98.0f;
+                const float gap = view.hand.size() > 1 ? std::min(cardW - 21.0f, (available - cardW) / (view.hand.size() - 1)) : 0.0f;
                 const float total = cardW + gap * (view.hand.size() > 0 ? view.hand.size() - 1 : 0);
                 const float startX = (sw - total) * .5f;
                 const float y = sh - cardH - 31.0f;
                 for (int i = static_cast<int>(view.hand.size()) - 1; i >= 0; --i) {
                     Rectangle r{startX + i * gap, y, cardW, cardH};
+                    if (i == selectedCard) r.y -= 13.0f;
                     if (CheckCollisionPointRec(mouse, r)) {
                         selectedCard = i;
                         const Card &card = view.hand[i];
-                        if (card.mColor == UNO::Game::CardColor::BLACK) {
+                        if (card.mColor == UNO::Game::CardColor::BLACK && isPlayable(card)) {
                             wildPicker = true;
                             audio.play("wild-open");
                         } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", i}, {"color", static_cast<int>(card.mColor)}});

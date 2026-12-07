@@ -85,11 +85,23 @@ CpuAction chooseCpuAction(const Game &game, int player) {
     }
 
     if (state.drewThisTurn) {
-        const int index = static_cast<int>(state.hand.size()) - 1;
-        if (index >= 0 && isPlayable(state, state.hand[static_cast<std::size_t>(index)])) {
+        int bestIndex = -1;
+        int bestScore = std::numeric_limits<int>::min();
+        const int drawnIndex = static_cast<int>(state.hand.size()) - 1;
+        for (int i = 0; i < static_cast<int>(state.hand.size()); ++i) {
+            const auto &card = state.hand[static_cast<std::size_t>(i)];
+            if (!isPlayable(state, card)) continue;
+            int score = scorePlay(state, i, card);
+            if (i == drawnIndex) score += 10;  // Prefer playing the card just drawn.
+            if (score > bestScore) {
+                bestScore = score;
+                bestIndex = i;
+            }
+        }
+        if (bestIndex >= 0) {
             action.kind = "play";
-            action.index = index;
-            action.color = resultingColor(state, index, state.hand[static_cast<std::size_t>(index)]);
+            action.index = bestIndex;
+            action.color = resultingColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)]);
         } else {
             action.kind = "pass";
         }
