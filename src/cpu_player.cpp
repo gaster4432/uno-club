@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <random>
+#include <vector>
 
 namespace uno {
 namespace {
@@ -67,9 +69,56 @@ int scorePlay(const Snapshot &state, int index, const UNO::Game::Card &card) {
     return score;
 }
 
+bool chance(float probability) {
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    static thread_local std::uniform_real_distribution<float> distribution(0.0f, 1.0f);
+    return distribution(rng) < probability;
+}
+
+int actionColor(const Snapshot &state, int index, const UNO::Game::Card &card, CpuDifficulty difficulty) {
+    const int color = resultingColor(state, index, card);
+    if (difficulty == CpuDifficulty::Easy && card.mColor == UNO::Game::CardColor::BLACK && chance(0.5f)) {
+        static thread_local std::mt19937 rng{std::random_device{}()};
+        return static_cast<int>(rng() % 4);
+    }
+    return color;
+}
+
+CpuAction randomLegalAction(const Snapshot &state, int player) {
+    std::vector<CpuAction> options;
+    auto addPlay = [&](int index) {
+        const auto &card = state.hand[static_cast<std::size_t>(index)];
+        options.push_back({"play", player, index, resultingColor(state, index, card)});
+    };
+    if (state.drewThisTurn) {
+        for (int i = 0; i < static_cast<int>(state.hand.size()); ++i) {
+            if (isPlayable(state, state.hand[static_cast<std::size_t>(i)])) addPlay(i);
+        }
+        options.push_back({"pass", player, -1, state.activeColor});
+    } else if (state.pendingDraw > 0) {
+        if (state.rules.stacking) {
+            for (int i = 0; i < static_cast<int>(state.hand.size()); ++i) {
+                const auto &card = state.hand[static_cast<std::size_t>(i)];
+                const bool isDrawCard = card.mText == UNO::Game::CardText::DRAW_TWO ||
+                                        card.mText == UNO::Game::CardText::DRAW_FOUR;
+                if (isDrawCard && isPlayable(state, card)) addPlay(i);
+            }
+        }
+        options.push_back({"draw", player, -1, state.activeColor});
+    } else {
+        for (int i = 0; i < static_cast<int>(state.hand.size()); ++i) {
+            if (isPlayable(state, state.hand[static_cast<std::size_t>(i)])) addPlay(i);
+        }
+        options.push_back({"draw", player, -1, state.activeColor});
+    }
+    if (options.empty()) return {"pass", player, -1, state.activeColor};
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    return options[static_cast<std::size_t>(rng() % options.size())];
+}
+
 } // namespace
 
-CpuAction chooseCpuAction(const Game &game, int player) {
+CpuAction chooseCpuAction(const Game &game, int player, CpuDifficulty difficulty) {
     const Snapshot state = game.snapshot(player);
     CpuAction action;
     action.player = player;
@@ -83,6 +132,10 @@ CpuAction chooseCpuAction(const Game &game, int player) {
         action.kind = "uno";
         return action;
     }
+
+    const bool blunder = (difficulty == CpuDifficulty::Easy && chance(0.55f)) ||
+                         (difficulty == CpuDifficulty::Normal && chance(0.12f));
+    if (blunder) return randomLegalAction(state, player);
 
     if (state.drewThisTurn) {
         int bestIndex = -1;
@@ -101,7 +154,7 @@ CpuAction chooseCpuAction(const Game &game, int player) {
         if (bestIndex >= 0) {
             action.kind = "play";
             action.index = bestIndex;
-            action.color = resultingColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)]);
+            action.color = actionColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)], difficulty);
         } else {
             action.kind = "pass";
         }
@@ -109,6 +162,10 @@ CpuAction chooseCpuAction(const Game &game, int player) {
     }
 
     if (state.pendingDraw > 0) {
+        if (!state.rules.stacking) {
+            action.kind = "draw";
+            return action;
+        }
         int bestIndex = -1;
         int bestScore = std::numeric_limits<int>::min();
         for (int i = 0; i < static_cast<int>(state.hand.size()); ++i) {
@@ -125,7 +182,7 @@ CpuAction chooseCpuAction(const Game &game, int player) {
         if (bestIndex >= 0) {
             action.kind = "play";
             action.index = bestIndex;
-            action.color = resultingColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)]);
+            action.color = actionColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)], difficulty);
         } else {
             action.kind = "draw";
         }
@@ -146,10 +203,36 @@ CpuAction chooseCpuAction(const Game &game, int player) {
     if (bestIndex >= 0) {
         action.kind = "play";
         action.index = bestIndex;
-        action.color = resultingColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)]);
+        action.color = actionColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)], difficulty);
     } else {
         action.kind = "draw";
     }
+    return action;
+}
+
+CpuAction chooseCpuJumpIn(const Game &game, int player, CpuDifficulty difficulty) {
+    const Snapshot state = game.snapshot(player);
+    CpuAction action;
+    action.player = player;
+    action.color = state.activeColor >= 0 && state.activeColor < 4 ? state.activeColor : 0;
+    if (!state.rules.jumpIn || state.gameOver || state.currentPlayer == player || state.pendingDraw > 0) return action;
+    if (difficulty == CpuDifficulty::Easy && chance(0.5f)) return action;  // Easy sometimes misses the jump-in.
+
+    int bestIndex = -1;
+    int bestScore = std::numeric_limits<int>::min();
+    for (int i = 0; i < static_cast<int>(state.hand.size()); ++i) {
+        const auto &card = state.hand[static_cast<std::size_t>(i)];
+        if (card.mColor != state.top.mColor || card.mText != state.top.mText) continue;
+        const int score = scorePlay(state, i, card);
+        if (score > bestScore) {
+            bestScore = score;
+            bestIndex = i;
+        }
+    }
+    if (bestIndex < 0) return action;
+    action.kind = "play";
+    action.index = bestIndex;
+    action.color = actionColor(state, bestIndex, state.hand[static_cast<std::size_t>(bestIndex)], difficulty);
     return action;
 }
 

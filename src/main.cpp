@@ -45,7 +45,7 @@ const Color kBlue{86, 136, 220, 255};
 const std::array<Color, 4> kColors{kRed, kYellow, kGreen, kBlue};
 const std::array<const char *, 16> kLabels{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "SKIP", "REV", "+2", "WILD", "+4", ""};
 
-enum class Screen { Lobby, Queue, Game };
+enum class Screen { Lobby, Queue, HouseRules, Game };
 
 float clamp01(float value) { return value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value; }
 float easeOutCubic(float value) {
@@ -101,6 +101,8 @@ struct Settings {
     float sfxVolume = 0.9f;
     float musicVolume = 0.16f;
     float voiceVolume = 1.0f;
+    uno::HouseRules houseRules{};
+    int cpuDifficulty = 1;
 };
 
 std::map<std::string, std::string> iniValues(const std::filesystem::path &iniPath) {
@@ -170,6 +172,27 @@ Settings loadSettings() {
     if (const auto found = merged.find("audio.sfx_volume"); found != merged.end()) settings.sfxVolume = parseFloatSetting(found->second, settings.sfxVolume);
     if (const auto found = merged.find("audio.music_volume"); found != merged.end()) settings.musicVolume = parseFloatSetting(found->second, settings.musicVolume);
     if (const auto found = merged.find("audio.voice_volume"); found != merged.end()) settings.voiceVolume = parseFloatSetting(found->second, settings.voiceVolume);
+    auto ruleBool = [&](const char *key, bool &target) {
+        if (const auto found = merged.find(std::string("house_rules.") + key); found != merged.end()) {
+            target = parseBoolSetting(found->second, target);
+        }
+    };
+    ruleBool("stacking", settings.houseRules.stacking);
+    ruleBool("skip_reverse_extra_turn", settings.houseRules.skipReverseExtraTurn);
+    ruleBool("draw_until_playable", settings.houseRules.drawUntilPlayable);
+    ruleBool("only_drawn_card", settings.houseRules.onlyDrawnCard);
+    ruleBool("force_play_drawn", settings.houseRules.forcePlayDrawn);
+    ruleBool("missed_uno_penalty", settings.houseRules.missedUnoPenalty);
+    ruleBool("seven_zero_swap", settings.houseRules.sevenZeroSwap);
+    ruleBool("jump_in", settings.houseRules.jumpIn);
+    ruleBool("mercy_rule", settings.houseRules.mercyRule);
+    ruleBool("points_to_500", settings.houseRules.pointsTo500);
+    if (const auto found = merged.find("house_rules.cpu_difficulty"); found != merged.end()) {
+        try {
+            settings.cpuDifficulty = std::clamp(std::stoi(found->second), 0, 2);
+        } catch (...) {
+        }
+    }
     return settings;
 }
 
@@ -311,6 +334,34 @@ std::string applyRemoteAction(uno::Game &game, const json &action) {
     if (!ok) std::cerr << "Ignored invalid peer action: " << action.dump() << '\n';
     return ok ? kind : std::string{};
 }
+
+json rulesToJson(const uno::HouseRules &rules) {
+    return {{"stacking", rules.stacking},
+            {"skipReverseExtraTurn", rules.skipReverseExtraTurn},
+            {"drawUntilPlayable", rules.drawUntilPlayable},
+            {"onlyDrawnCard", rules.onlyDrawnCard},
+            {"forcePlayDrawn", rules.forcePlayDrawn},
+            {"missedUnoPenalty", rules.missedUnoPenalty},
+            {"sevenZeroSwap", rules.sevenZeroSwap},
+            {"jumpIn", rules.jumpIn},
+            {"mercyRule", rules.mercyRule},
+            {"pointsTo500", rules.pointsTo500}};
+}
+
+uno::HouseRules rulesFromJson(const json &data) {
+    uno::HouseRules rules;
+    rules.stacking = data.value("stacking", rules.stacking);
+    rules.skipReverseExtraTurn = data.value("skipReverseExtraTurn", rules.skipReverseExtraTurn);
+    rules.drawUntilPlayable = data.value("drawUntilPlayable", rules.drawUntilPlayable);
+    rules.onlyDrawnCard = data.value("onlyDrawnCard", rules.onlyDrawnCard);
+    rules.forcePlayDrawn = data.value("forcePlayDrawn", rules.forcePlayDrawn);
+    rules.missedUnoPenalty = data.value("missedUnoPenalty", rules.missedUnoPenalty);
+    rules.sevenZeroSwap = data.value("sevenZeroSwap", rules.sevenZeroSwap);
+    rules.jumpIn = data.value("jumpIn", rules.jumpIn);
+    rules.mercyRule = data.value("mercyRule", rules.mercyRule);
+    rules.pointsTo500 = data.value("pointsTo500", rules.pointsTo500);
+    return rules;
+}
 }
 
 int main(int argc, char **argv) {
@@ -386,6 +437,14 @@ int main(int argc, char **argv) {
     bool micMuted = false;
     bool cpuMode = false;
     float cpuTimer = 0.0f;
+    bool pendingCpuMode = false;
+    uno::HouseRules pendingRules = settings.houseRules;
+    uno::HouseRules activeRules = settings.houseRules;
+    int pendingDifficulty = settings.cpuDifficulty;
+    uno::CpuDifficulty activeDifficulty = uno::CpuDifficulty::Normal;
+    int rulesFocus = 0;
+    std::array<int, 2> matchScores{0, 0};
+    bool roundScored = false;
     bool musicEnabled = settings.musicEnabled;
     bool previousGameOver = false;
     bool previousPeerConnected = false;
@@ -419,6 +478,39 @@ int main(int argc, char **argv) {
         wildPickerAge = 0.0f;
     };
     auto showToast = [&](const std::string &value) { toast = value; toastTime = 2.3f; toastAge = 0.0f; };
+    struct RuleRow {
+        const char *label;
+        const char *desc;
+        bool *value;
+    };
+    auto ruleRows = [&]() {
+        return std::vector<RuleRow>{
+            {"Stacking draw cards", "+2/+4 can be answered with another draw card", &pendingRules.stacking},
+            {"Skip/Reverse extra turn", "In 2-player, Skip & Reverse let you play again", &pendingRules.skipReverseExtraTurn},
+            {"Draw until playable", "Keep drawing until a card matches", &pendingRules.drawUntilPlayable},
+            {"Only drawn card after draw", "After drawing, only that card may be played", &pendingRules.onlyDrawnCard},
+            {"Force play drawn card", "If a drawn card can play, you must play a card", &pendingRules.forcePlayDrawn},
+            {"Missed UNO penalty", "Playing to 1 card without UNO costs 2 cards", &pendingRules.missedUnoPenalty},
+            {"7-0 hand swap", "7 swaps hands · 0 rotates hands (swap in 2P)", &pendingRules.sevenZeroSwap},
+            {"Jump-In exact match", "Play an exact duplicate of the top card out of turn", &pendingRules.jumpIn},
+            {"Mercy rule (25 cards)", "Reaching 25 cards loses the round", &pendingRules.mercyRule},
+            {"First to 500 points", "Score rounds from leftover cards; first to 500 wins", &pendingRules.pointsTo500},
+        };
+    };
+    auto houseRowCount = [&]() { return static_cast<int>(ruleRows().size()) + (pendingCpuMode ? 1 : 0); };
+    auto toggleRuleRow = [&](int row, int direction = 1) {
+        if (pendingCpuMode && row == 0) {
+            pendingDifficulty = (pendingDifficulty + direction + 3) % 3;
+            audio.play("select", 0.7f);
+            return;
+        }
+        const int index = row - (pendingCpuMode ? 1 : 0);
+        auto rows = ruleRows();
+        if (index >= 0 && index < static_cast<int>(rows.size()) && rows[static_cast<std::size_t>(index)].value) {
+            *rows[static_cast<std::size_t>(index)].value = !*rows[static_cast<std::size_t>(index)].value;
+            audio.play("mic-toggle", 0.55f);
+        }
+    };
     auto submitAction = [&](const json &action) -> bool {
         const std::string kind = action.value("kind", "");
         bool ok = false;
@@ -449,6 +541,9 @@ int main(int argc, char **argv) {
         match.leave();
         cpuMode = false;
         cpuTimer = 0.0f;
+        activeRules = pendingRules;
+        matchScores = {0, 0};
+        roundScored = false;
         micMuted = false;
         voice.start();
         audio.play("click");
@@ -502,6 +597,10 @@ int main(int argc, char **argv) {
         match.leave();
         cpuMode = true;
         cpuTimer = 0.7f;
+        activeRules = pendingRules;
+        activeDifficulty = static_cast<uno::CpuDifficulty>(pendingDifficulty);
+        matchScores = {0, 0};
+        roundScored = false;
         opponentName = "CPU";
         wildPicker = false;
         selectedCard = 0;
@@ -512,6 +611,7 @@ int main(int argc, char **argv) {
         resetCardAnimations();
         std::random_device random;
         const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
+        game.setRules(activeRules);
         game.start(seed);
         gameStarted = true;
         screen = Screen::Game;
@@ -520,6 +620,46 @@ int main(int argc, char **argv) {
         audio.play("shuffle");
         audio.play("card-fan", 0.55f);
         showToast("Playing against the CPU");
+    };
+    auto openRules = [&](bool cpu) {
+        pendingCpuMode = cpu;
+        rulesFocus = 0;
+        screen = Screen::HouseRules;
+        audio.play("click", 0.7f);
+    };
+    auto backToLobby = [&]() {
+        audio.play("back", 0.7f);
+        screen = Screen::Lobby;
+        status = "Two seats. Shuffle up.";
+    };
+    auto confirmRules = [&]() {
+        if (pendingCpuMode) startCpuGame();
+        else startSearch();
+    };
+    auto startNextRound = [&]() {
+        if (!cpuMode && !match.host()) {
+            showToast("Waiting for the host to start the next round");
+            return;
+        }
+        resetCardAnimations();
+        previousGameOver = false;
+        previousCurrentPlayer = -1;
+        previousPendingDraw = 0;
+        previousOpponentUno = false;
+        selectedCard = 0;
+        wildPicker = false;
+        roundScored = false;
+        cpuTimer = 0.7f;
+        std::random_device random;
+        const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
+        game.setRules(activeRules);
+        game.start(seed);
+        gameStarted = true;
+        screen = Screen::Game;
+        audio.play("shuffle");
+        audio.play("card-fan", 0.55f);
+        if (!cpuMode) match.sendGame({{"type", "start"}, {"seed", seed}, {"rules", rulesToJson(activeRules)}});
+        showToast("Next round");
     };
 
     while (!WindowShouldClose()) {
@@ -541,6 +681,7 @@ int main(int argc, char **argv) {
         if (match.matched() && !gameStarted && match.channelOpen() && match.host()) {
             std::random_device random;
             const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
+            game.setRules(activeRules);
             game.start(seed);
             gameStarted = true;
             previousGameOver = false;
@@ -550,11 +691,17 @@ int main(int argc, char **argv) {
             resetCardAnimations();
             audio.play("shuffle");
             audio.play("card-fan", 0.55f);
-            match.sendGame({{"type", "start"}, {"seed", seed}});
+            match.sendGame({{"type", "start"}, {"seed", seed}, {"rules", rulesToJson(activeRules)}});
         }
         for (const auto &message : match.takeGameMessages()) {
             const std::string type = message.value("type", "");
-            if (type == "start" && match.player() == 1 && !gameStarted) {
+            if (type == "start" && match.player() == 1 && (!gameStarted || previousGameOver)) {
+                if (message.contains("rules")) {
+                    activeRules = rulesFromJson(message["rules"]);
+                    pendingRules = activeRules;
+                }
+                roundScored = false;
+                game.setRules(activeRules);
                 game.start(message.value("seed", 0u));
                 gameStarted = true;
                 previousGameOver = false;
@@ -585,6 +732,11 @@ int main(int argc, char **argv) {
                 previousSnapshotTop = snap.top;
             }
             if (!previousGameOver && snap.gameOver) {
+                if (activeRules.pointsTo500 && !roundScored && snap.winner >= 0) {
+                    const int loser = 1 - snap.winner;
+                    matchScores[static_cast<std::size_t>(snap.winner)] += uno::handPoints(game.snapshot(loser).hand);
+                    roundScored = true;
+                }
                 audio.play(snap.winner == viewerPlayer ? "win" : "lose");
             }
             if (previousCurrentPlayer >= 0 && previousCurrentPlayer != viewerPlayer && snap.currentPlayer == viewerPlayer && !snap.gameOver) {
@@ -598,21 +750,33 @@ int main(int argc, char **argv) {
         }
         if (cpuMode && gameStarted && screen == Screen::Game) {
             const auto cpuState = game.snapshot(1);
-            if (!cpuState.gameOver && cpuState.currentPlayer == 1) {
-                cpuTimer -= dt;
-                if (cpuTimer <= 0.0f) {
-                    const uno::CpuAction action = uno::chooseCpuAction(game, 1);
-                    if (uno::applyCpuAction(game, action)) {
-                        if (action.kind == "play") audio.cardPlaced(0.55f);
-                        else if (action.kind == "draw") audio.cardSlid(0.55f);
-                        else if (action.kind == "pass") audio.play("card-slide", 0.35f);
-                        else if (action.kind == "uno") audio.play("uno", 0.8f);
-                        const auto after = game.snapshot(1);
-                        if (action.kind == "play" && after.hand.size() == 1) audio.play("uno", 0.75f);
-                        cpuTimer = action.kind == "uno" ? 0.35f : after.drewThisTurn ? 0.55f : 0.75f;
-                    } else {
-                        std::cerr << "CPU action could not be applied: " << action.kind << '\n';
-                        cpuTimer = 1.0f;
+            if (!cpuState.gameOver) {
+                uno::CpuAction action;
+                bool hasAction = false;
+                if (cpuState.currentPlayer == 1) {
+                    action = uno::chooseCpuAction(game, 1, activeDifficulty);
+                    hasAction = true;
+                } else if (activeRules.jumpIn) {
+                    action = uno::chooseCpuJumpIn(game, 1, activeDifficulty);
+                    hasAction = action.kind == "play";
+                }
+                if (hasAction) {
+                    cpuTimer -= dt;
+                    if (cpuTimer <= 0.0f) {
+                        if (uno::applyCpuAction(game, action)) {
+                            if (action.kind == "play") audio.cardPlaced(0.55f);
+                            else if (action.kind == "draw") audio.cardSlid(0.55f);
+                            else if (action.kind == "pass") audio.play("card-slide", 0.35f);
+                            else if (action.kind == "uno") audio.play("uno", 0.8f);
+                            const auto after = game.snapshot(1);
+                            if (action.kind == "play" && after.hand.size() == 1) audio.play("uno", 0.75f);
+                            const float baseDelay = activeDifficulty == uno::CpuDifficulty::Easy ? 1.15f
+                                : activeDifficulty == uno::CpuDifficulty::Hard ? 0.55f : 0.75f;
+                            cpuTimer = action.kind == "uno" ? 0.35f : after.drewThisTurn ? baseDelay * 0.7f : baseDelay;
+                        } else {
+                            std::cerr << "CPU action could not be applied: " << action.kind << '\n';
+                            cpuTimer = 1.0f;
+                        }
                     }
                 }
             }
@@ -639,6 +803,8 @@ int main(int argc, char **argv) {
         const bool yPressed = gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_UP);
         const bool leftPressed = IsKeyPressed(KEY_LEFT) || (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_LEFT));
         const bool rightPressed = IsKeyPressed(KEY_RIGHT) || (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_RIGHT));
+        const bool upPressed = IsKeyPressed(KEY_UP) || (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_UP));
+        const bool downPressed = IsKeyPressed(KEY_DOWN) || (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_DOWN));
         const bool confirmPressed = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || aPressed;
         const bool escapePressed = IsKeyPressed(KEY_ESCAPE);
         const bool cancelPressed = escapePressed || bPressed;
@@ -653,8 +819,28 @@ int main(int argc, char **argv) {
                 if (character >= 32 && character <= 126 && playerName.size() < 18) playerName.push_back(static_cast<char>(character));
                 character = GetCharPressed();
             }
-            if (((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_C)) || xPressed) startCpuGame();
-            else if (confirmPressed || IsKeyPressed(KEY_SPACE)) startSearch();
+            if (((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_C)) || xPressed) openRules(true);
+            else if (confirmPressed || IsKeyPressed(KEY_SPACE)) openRules(false);
+        } else if (screen == Screen::HouseRules) {
+            const int rows = houseRowCount();
+            const int totalFocus = rows + 2;
+            if (rulesFocus < 0 || rulesFocus >= totalFocus) rulesFocus = 0;
+            if (upPressed) {
+                rulesFocus = (rulesFocus + totalFocus - 1) % totalFocus;
+                audio.play("navigate", 0.45f);
+            }
+            if (downPressed) {
+                rulesFocus = (rulesFocus + 1) % totalFocus;
+                audio.play("navigate", 0.45f);
+            }
+            if (leftPressed && rulesFocus < rows) toggleRuleRow(rulesFocus, -1);
+            if (rightPressed && rulesFocus < rows) toggleRuleRow(rulesFocus, 1);
+            if (confirmPressed || IsKeyPressed(KEY_SPACE)) {
+                if (rulesFocus < rows) toggleRuleRow(rulesFocus, 1);
+                else if (rulesFocus == rows) confirmRules();
+                else backToLobby();
+            }
+            if (cancelPressed) backToLobby();
         } else if (screen == Screen::Queue) {
             if (cancelPressed) cancelSearch();
         } else if (screen == Screen::Game && gameStarted) {
@@ -689,12 +875,17 @@ int main(int argc, char **argv) {
             } else if (!view.gameOver) {
                 if (leftPressed) moveSelected(-1);
                 if (rightPressed) moveSelected(1);
-                if ((aPressed || IsKeyPressed(KEY_ENTER)) && view.currentPlayer == viewerPlayer && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
+                if ((aPressed || IsKeyPressed(KEY_ENTER)) && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
                     const Card &card = view.hand[selectedCard];
-                    if (card.mColor == UNO::Game::CardColor::BLACK && isPlayable(card)) {
-                        wildPicker = true;
-                        audio.play("wild-open");
-                    } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
+                    const bool myTurn = view.currentPlayer == viewerPlayer;
+                    const bool canJump = !myTurn && activeRules.jumpIn && view.pendingDraw == 0 &&
+                                         card.mColor == view.top.mColor && card.mText == view.top.mText;
+                    if (myTurn || canJump) {
+                        if (card.mColor == UNO::Game::CardColor::BLACK && isPlayable(card)) {
+                            wildPicker = true;
+                            audio.play("wild-open");
+                        } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
+                    }
                 }
                 if ((bPressed || IsKeyPressed(KEY_SPACE)) && view.currentPlayer == viewerPlayer) {
                     if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", viewerPlayer}});
@@ -726,7 +917,7 @@ int main(int argc, char **argv) {
                         break;
                     }
                 }
-            } else if (view.currentPlayer == viewerPlayer && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            } else if ((view.currentPlayer == viewerPlayer || activeRules.jumpIn) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 // Match the drawn hand layout exactly so clicks land on the visible card.
                 const float cardW = std::min(84.0f, (sw - 100.0f) / std::max<std::size_t>(1, std::min<std::size_t>(view.hand.size(), 7)));
                 const float cardH = cardW * 1.43f;
@@ -741,10 +932,15 @@ int main(int argc, char **argv) {
                     if (CheckCollisionPointRec(mouse, r)) {
                         selectedCard = i;
                         const Card &card = view.hand[i];
-                        if (card.mColor == UNO::Game::CardColor::BLACK && isPlayable(card)) {
-                            wildPicker = true;
-                            audio.play("wild-open");
-                        } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
+                        const bool myTurn = view.currentPlayer == viewerPlayer;
+                        const bool canJump = !myTurn && activeRules.jumpIn && view.pendingDraw == 0 &&
+                                             card.mColor == view.top.mColor && card.mText == view.top.mText;
+                        if (myTurn || canJump) {
+                            if (card.mColor == UNO::Game::CardColor::BLACK && isPlayable(card)) {
+                                wildPicker = true;
+                                audio.play("wild-open");
+                            } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
+                        }
                         break;
                     }
                 }
@@ -764,7 +960,7 @@ int main(int argc, char **argv) {
 
         BeginDrawing();
         drawBackground();
-        const char *onlineLabel = screen == Screen::Lobby ? "TABLE OPEN" : screen == Screen::Queue ? "SEARCHING" : cpuMode ? "VS CPU" : "IN A MATCH";
+        const char *onlineLabel = screen == Screen::Lobby ? "TABLE OPEN" : screen == Screen::Queue ? "SEARCHING" : screen == Screen::HouseRules ? (pendingCpuMode ? "CPU SETUP" : "HOUSE RULES") : cpuMode ? "VS CPU" : "IN A MATCH";
         drawBrand(font, micIcon, micOffIcon, micMuted || !match.voiceAvailable(), sw, onlineLabel, match.remoteLevel(), micMuted ? 0.0f : match.inputLevel());
 
         if (screen == Screen::Lobby) {
@@ -781,8 +977,8 @@ int main(int argc, char **argv) {
             text(font, playerName + (static_cast<int>(GetTime() * 2) % 2 ? "▏" : ""), nameRect.x + 15, nameRect.y + 13, 17, WHITE);
             Rectangle startRect{nameRect.x, nameRect.y + 62, nameRect.width * .48f, 54};
             Rectangle cpuRect{nameRect.x + nameRect.width * .52f, nameRect.y + 62, nameRect.width * .48f, 54};
-            if (button(font, startRect, "Find a table ↗", true) || IsKeyPressed(KEY_SPACE)) startSearch();
-            if (button(font, cpuRect, "Play vs CPU", false)) startCpuGame();
+            if (button(font, startRect, "Find a table ↗", true) || IsKeyPressed(KEY_SPACE)) openRules(false);
+            if (button(font, cpuRect, "Play vs CPU", false)) openRules(true);
             text(font, status, nameRect.x, startRect.y + 65, 12, kMuted);
             text(font, "A  ONLINE     X  VS CPU     B  BACK      ·      CONTROLLER READY", 76, sh - 56.0f, 11, kMuted, .8f);
 
@@ -810,6 +1006,43 @@ int main(int argc, char **argv) {
             text(font, "VOICE ON", tag.x + 27, tag.y + 9, 9, WHITE, .7f);
             text(font, "01 — 02", art.x + 16, art.y + art.height - 28, 10.5f, kMuted, .8f);
             text(font, "MAKE IT A GOOD ONE", art.x + art.width - 156, art.y + art.height - 28, 10.5f, kMuted, .7f);
+        } else if (screen == Screen::HouseRules) {
+            centeredText(font, "House rules", sw * .5f, 84, 44, WHITE, -1.0f);
+            centeredText(font, pendingCpuMode ? "CPU table — pick the difficulty and toggles" : "Online table — the host's rules apply to both players", sw * .5f, 140, 15, kMuted);
+            const float rowW = std::min(740.0f, static_cast<float>(sw) - 120.0f);
+            const float rowX = (sw - rowW) * .5f;
+            const Vector2 mouse = GetMousePosition();
+            float y = 168.0f;
+            int focusIndex = 0;
+            auto drawRuleRow = [&](Rectangle rect, const char *label, const char *desc, const char *valueText, bool valueOn, int rowIndex) {
+                const bool focused = rulesFocus == rowIndex;
+                DrawRectangleRounded(rect, .18f, 8, focused ? Color{245, 248, 236, 30} : Color{245, 248, 236, 12});
+                if (focused) DrawRectangleRoundedLinesEx(rect, .18f, 8, 1.5f, kLime);
+                text(font, label, rect.x + 16, rect.y + 5, 15, WHITE);
+                text(font, desc, rect.x + 16, rect.y + 24, 11, kMuted);
+                Rectangle pill{rect.x + rect.width - 88, rect.y + 7, 72, 26};
+                DrawRectangleRounded(pill, .3f, 6, valueOn ? kLime : Color{245, 248, 236, 18});
+                centeredText(font, valueText, pill.x + pill.width * .5f, pill.y + 6, 12, valueOn ? Color{24, 33, 20, 255} : WHITE);
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, rect)) toggleRuleRow(rowIndex, 1);
+            };
+            if (pendingCpuMode) {
+                static const char *difficultyNames[] = {"EASY", "NORMAL", "HARD"};
+                drawRuleRow({rowX, y, rowW, 42}, "CPU difficulty", "Easy blunders often · Normal is beatable · Hard is relentless", difficultyNames[pendingDifficulty], pendingDifficulty > 0, focusIndex++);
+                y += 46.0f;
+            }
+            for (const auto &row : ruleRows()) {
+                drawRuleRow({rowX, y, rowW, 42}, row.label, row.desc, *row.value ? "ON" : "OFF", *row.value, focusIndex++);
+                y += 46.0f;
+            }
+            y += 6.0f;
+            const Rectangle startBtn{rowX, y, (rowW - 12.0f) * .5f, 46};
+            const Rectangle backBtn{rowX + (rowW - 12.0f) * .5f + 12.0f, y, (rowW - 12.0f) * .5f, 46};
+            if (rulesFocus == focusIndex) DrawRectangleRoundedLinesEx(startBtn, .2f, 8, 2.0f, kLime);
+            if (button(font, startBtn, pendingCpuMode ? "Start CPU game" : "Find a table", true)) confirmRules();
+            ++focusIndex;
+            if (rulesFocus == focusIndex) DrawRectangleRoundedLinesEx(backBtn, .2f, 8, 2.0f, kLime);
+            if (button(font, backBtn, "Back", false)) backToLobby();
+            centeredText(font, "UP/DOWN choose · LEFT/RIGHT or A toggle · B back", sw * .5f, y + 58, 11, kMuted);
         } else if (screen == Screen::Queue) {
             centeredText(font, "Take a seat.", sw * .5f, sh * .31f, 57, WHITE, -1.5f);
             centeredText(font, "We’re finding your second player.", sw * .5f, sh * .31f + 75, 17, kMuted);
@@ -919,10 +1152,19 @@ int main(int argc, char **argv) {
                 }
                 std::string info;
                 if (view.gameOver) info = view.winner == viewerPlayer ? "That was a good one. Shuffle up again?" : "Nice round. You’ll get them next time.";
-                else if (view.pendingDraw) info = "Take " + std::to_string(view.pendingDraw) + " cards or play a matching draw card.";
-                else if (view.drewThisTurn) info = "Card drawn. Play it if you can, or pass your turn.";
+                else if (view.unoVulnerable) info = "Call UNO now — or draw 2 penalty cards!";
+                else if (view.pendingDraw) info = activeRules.stacking
+                    ? "Take " + std::to_string(view.pendingDraw) + " cards or play a matching draw card."
+                    : "Take " + std::to_string(view.pendingDraw) + " cards — stacking is off.";
+                else if (view.drewThisTurn) info = "Card drawn. Play a matching card if you can, or pass your turn.";
                 else info = view.currentPlayer == viewerPlayer ? "Match the color or number. No mercy." : cpuMode ? "CPU is making a move…" : "Opponent is making a move…";
-                centeredText(font, info, sw * .5f, table.y + 314, 12, Color{221, 232, 216, 255});
+                centeredText(font, info, sw * .5f, table.y + 314, 12, view.unoVulnerable && !view.gameOver ? kYellow : Color{221, 232, 216, 255});
+                if (activeRules.pointsTo500) {
+                    const std::string scoreText = "SCORE  YOU " + std::to_string(matchScores[static_cast<std::size_t>(viewerPlayer)]) +
+                        " — " + std::to_string(matchScores[static_cast<std::size_t>(1 - viewerPlayer)]) +
+                        (cpuMode ? " CPU" : " OPPONENT") + " · FIRST TO 500";
+                    centeredText(font, scoreText, sw * .5f, table.y + 334, 11, kLime);
+                }
 
                 for (std::size_t i = 0; i < view.hand.size(); ++i) {
                     Rectangle r = handRectFor(static_cast<int>(i));
@@ -978,8 +1220,14 @@ int main(int argc, char **argv) {
                     submitAction({{"kind", "pass"}, {"player", viewerPlayer}});
                 text(font, cpuMode ? "← → CHOOSE CARD     A PLAY     B DRAW / PASS     N MUSIC" : "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC     N MUSIC", 57, sh - 12, 10.5f, kMuted, .6f);
                 if (view.gameOver) {
+                    const bool matchLeft = activeRules.pointsTo500 && matchScores[0] < 500 && matchScores[1] < 500;
                     Rectangle again{sw * .5f - 95, table.y + table.height * .47f, 190, 46};
-                    if (button(font, again, "Back to lobby", true) || confirmPressed) leaveMatch();
+                    if (matchLeft) {
+                        if (button(font, again, "Next round", true)) startNextRound();
+                        else if (confirmPressed) startNextRound();
+                    } else if (button(font, again, "Back to lobby", true) || confirmPressed) {
+                        leaveMatch();
+                    }
                 }
             }
             const std::string conn = cpuMode ? "LOCAL TABLE · VS CPU" : match.peerConnected() ? "PEER-TO-PEER · ENCRYPTED" : match.status();

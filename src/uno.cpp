@@ -45,6 +45,7 @@ void Game::start(uint32_t seed) {
     mGameOver = false;
     mWinner = -1;
     mUnoCalled = {false, false};
+    mUnoVulnerable = {false, false};
     mStarted = true;
 }
 
@@ -60,6 +61,9 @@ Snapshot Game::snapshot(int player) const {
     state.gameOver = mGameOver;
     state.unoCalled = mUnoCalled[player];
     state.opponentUno = mUnoCalled[1 - player];
+    state.unoVulnerable = mUnoVulnerable[player];
+    state.opponentUnoVulnerable = mUnoVulnerable[1 - player];
+    state.rules = mRules;
     state.winner = mWinner;
     state.top = mTopCard;
     state.matchingCard = mActiveCard;
@@ -69,6 +73,18 @@ Snapshot Game::snapshot(int player) const {
 
 void Game::addCards(int player, int count) {
     for (int i = 0; i < count; ++i) mHands[player].push_back(mDeck.Draw());
+    if (mRules.mercyRule && !mGameOver && mHands[player].size() >= 25) {
+        mGameOver = true;
+        mWinner = 1 - player;
+    }
+}
+
+void Game::penalizeMissedUno(int player) {
+    if (!mRules.missedUnoPenalty || !validPlayer(player)) return;
+    if (mUnoVulnerable[player] && mHands[player].size() == 1 && !mUnoCalled[player]) {
+        mUnoVulnerable[player] = false;
+        addCards(player, 2);
+    }
 }
 
 void Game::advanceTurn() {
@@ -77,14 +93,24 @@ void Game::advanceTurn() {
 }
 
 bool Game::play(int player, int handIndex, int chosenColor) {
-    if (!mStarted || !validPlayer(player) || player != mCurrentPlayer || mGameOver) return false;
+    if (!mStarted || !validPlayer(player) || mGameOver) return false;
+    penalizeMissedUno(player);
     if (chosenColor < 0 || chosenColor > 3) return false;
     auto &hand = mHands[player];
     if (handIndex < 0 || handIndex >= static_cast<int>(hand.size())) return false;
 
     const Card played = hand[handIndex];
+    const bool wasCurrent = player == mCurrentPlayer;
+    const bool exactTopDuplicate = played.mColor == mTopCard.mColor && played.mText == mTopCard.mText;
+    const bool jumpInPlay = !wasCurrent && mRules.jumpIn && mPendingDraw == 0 && exactTopDuplicate;
+    if (!wasCurrent && !jumpInPlay) return false;
+    if (mPendingDraw > 0 && !mRules.stacking) return false;
+    if (wasCurrent && mRules.onlyDrawnCard && mDrewThisTurn &&
+        handIndex != static_cast<int>(hand.size()) - 1) return false;
+
     Card playableCheck = played;
     if (!playableCheck.CanBePlayedAfter(mActiveCard)) return false;
+    if (jumpInPlay) mCurrentPlayer = player;
 
     hand.erase(hand.begin() + handIndex);
     mDiscardPile.Add(played);
@@ -97,15 +123,30 @@ bool Game::play(int player, int handIndex, int chosenColor) {
         mActiveColor = static_cast<int>(played.mColor);
     }
     mUnoCalled[player] = false;
+    mUnoVulnerable[player] = false;
     mDrewThisTurn = false;
 
+    const int value = static_cast<int>(played.mText);
     if (hand.empty()) {
+        // Official scoring counts the final draw penalty in the loser's hand.
+        if (value == kDrawTwo) addCards(1 - player, 2);
+        else if (value == kDrawFour) addCards(1 - player, 4);
         mGameOver = true;
         mWinner = player;
         return true;
     }
 
-    const int value = static_cast<int>(played.mText);
+    if (mRules.sevenZeroSwap && (played.mText == CardText::ZERO || played.mText == CardText::SEVEN)) {
+        std::swap(mHands[0], mHands[1]);
+        std::swap(mUnoCalled[0], mUnoCalled[1]);
+        std::swap(mUnoVulnerable[0], mUnoVulnerable[1]);
+        for (int p = 0; p < 2; ++p) {
+            if (mHands[p].size() == 1 && !mUnoCalled[p]) mUnoVulnerable[p] = mRules.missedUnoPenalty;
+            else if (mHands[p].size() != 1) { mUnoCalled[p] = false; mUnoVulnerable[p] = false; }
+        }
+    }
+    if (mHands[player].size() == 1 && mRules.missedUnoPenalty) mUnoVulnerable[player] = true;
+
     if (mPendingDraw > 0) {
         mPendingDraw += value == kDrawTwo ? 2 : 4;
         advanceTurn();
@@ -113,9 +154,13 @@ bool Game::play(int player, int handIndex, int chosenColor) {
         mPendingDraw = value == kDrawTwo ? 2 : 4;
         advanceTurn();
     } else if (value == kSkip || value == kReverse) {
-        // In a two-player UNO game, Skip and Reverse give the same player another turn.
-        mActiveCard.mText = CardText::EMPTY;
-        mDrewThisTurn = false;
+        if (mRules.skipReverseExtraTurn) {
+            // In a two-player UNO game, Skip and Reverse give the same player another turn.
+            mActiveCard.mText = CardText::EMPTY;
+            mDrewThisTurn = false;
+        } else {
+            advanceTurn();
+        }
     } else {
         advanceTurn();
     }
@@ -124,6 +169,8 @@ bool Game::play(int player, int handIndex, int chosenColor) {
 
 bool Game::draw(int player) {
     if (!mStarted || !validPlayer(player) || player != mCurrentPlayer || mGameOver || mDrewThisTurn) return false;
+    penalizeMissedUno(player);
+    if (mGameOver) return false;
     const int count = mPendingDraw > 0 ? mPendingDraw : 1;
     if (!mDeck.CanDraw(static_cast<std::size_t>(count))) return false;
     if (mPendingDraw > 0) {
@@ -131,6 +178,14 @@ bool Game::draw(int player) {
         mPendingDraw = 0;
         mActiveCard.mText = CardText::EMPTY;
         advanceTurn();
+    } else if (mRules.drawUntilPlayable) {
+        do {
+            addCards(player, 1);
+            if (mGameOver || !mDeck.CanDraw(1)) break;
+            Card drawn = mHands[player].back();
+            if (drawn.CanBePlayedAfter(mActiveCard)) break;
+        } while (true);
+        mDrewThisTurn = true;
     } else {
         addCards(player, 1);
         mDrewThisTurn = true;
@@ -140,6 +195,13 @@ bool Game::draw(int player) {
 
 bool Game::pass(int player) {
     if (!mStarted || !validPlayer(player) || player != mCurrentPlayer || mGameOver || !mDrewThisTurn) return false;
+    penalizeMissedUno(player);
+    if (mRules.forcePlayDrawn) {
+        for (auto &card : mHands[player]) {
+            Card candidate = card;
+            if (candidate.CanBePlayedAfter(mActiveCard)) return false;
+        }
+    }
     advanceTurn();
     return true;
 }
@@ -147,11 +209,34 @@ bool Game::pass(int player) {
 bool Game::callUno(int player) {
     if (!mStarted || !validPlayer(player) || mGameOver || mHands[player].size() != 1) return false;
     mUnoCalled[player] = true;
+    mUnoVulnerable[player] = false;
     return true;
 }
 
 int cardCode(const Card &card) {
     return static_cast<int>(card.mColor) * 16 + static_cast<int>(card.mText);
+}
+
+int cardPoints(const Card &card) {
+    switch (card.mText) {
+        case CardText::SKIP:
+        case CardText::REVERSE:
+        case CardText::DRAW_TWO:
+            return 20;
+        case CardText::WILD:
+        case CardText::DRAW_FOUR:
+            return 50;
+        case CardText::EMPTY:
+            return 0;
+        default:
+            return static_cast<int>(card.mText);
+    }
+}
+
+int handPoints(const std::vector<Card> &hand) {
+    int points = 0;
+    for (const Card &card : hand) points += cardPoints(card);
+    return points;
 }
 
 std::string colorName(int color) {

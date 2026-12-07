@@ -97,6 +97,7 @@ The TURN key token needs permission to generate TURN credentials. See [Cloudflar
 | Move through hand | Left / Right arrows | D-pad or left stick |
 | Play selected card | Enter / click card | A (south face button) |
 | Play vs CPU (lobby) | Click “Play vs CPU” or Ctrl+C | X (west face button) in lobby |
+| House rules screen | Up/Down + Enter/click row to toggle | D-pad Up/Down, A to toggle, B back |
 | Draw / pass | Space / click button | B (east face button) |
 | Call UNO | U / click button | X (west face button) |
 | Mute microphone | M / click mic icon | Y (north face button) |
@@ -109,7 +110,8 @@ Raylib’s standard gamepad mapping is used. This is intended to work with Xbox 
 ## Gameplay and networking notes
 
 - Online play is a two-player, peer-hosted match. Both clients run the C++ rules engine from the host’s match seed and replay validated actions over an ordered WebRTC DataChannel. The Worker never sees the deck or game state. Local CPU games run the same C++ engine on one machine (you are seat 0; `src/cpu_player.cpp` drives seat 1 with paced turns) and need no network connection.
-- The reused card-matching rules allow stacking +2/+4 draw cards. The UNO call is tracked/displayed, but the missed-UNO challenge/penalty is not implemented yet.
+- After choosing CPU or online in the lobby, a house-rules screen lets you toggle: stacking draw cards, Skip/Reverse extra turn (2-player), draw until playable, only-drawn-card-after-draw, force-play drawn card, missed-UNO penalty (draw 2), 7-0 hand swap, Jump-In exact matches, mercy rule (25 cards loses), and first-to-500-points scoring. Defaults can be set in `uno.ini` under `[house_rules]` (plus `cpu_difficulty`). Online, the host's toggles are sent with the match seed and apply to both players. CPU difficulty is selectable for CPU games: Easy blunders often, Normal plays close to optimal with rare mistakes, Hard is relentless.
+- The reused card-matching rules allow stacking +2/+4 draw cards by default. Reaction-style house rules that need real-time physical actions (e.g. slap-the-deck variants) are not included.
 - Because this is peer-to-peer rather than a trusted authoritative game server, a modified client can cheat; it is intended for casual play, not ranked/tournament play. The Worker queue is currently open; add authentication/rate limits before operating a public service. TURN API tokens stay on the Worker, but short-lived TURN credentials are intentionally handed to matched clients.
 - Each player must allow microphone access at the operating-system level. Mute is local. Headphones are recommended because native microphone/speaker audio is not echo-cancelled by this build; music pauses automatically while voice is live, and the small level meter by the mic icon shows local input (white) and opponent voice (green).
 - WebRTC media is DTLS-SRTP encrypted. Offer/answer and ICE metadata pass through the Cloudflare Worker; gameplay and voice stay peer-to-peer (or relay through TURN if needed).
