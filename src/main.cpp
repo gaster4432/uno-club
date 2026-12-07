@@ -1,8 +1,10 @@
-#include "match_client.h"
-#include "svg_loader.h"
 #include "uno.h"
 
 #include "raylib.h"
+#include "game_audio.h"
+#include "match_client.h"
+#include "svg_loader.h"
+
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
@@ -13,9 +15,17 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
+
+// raylib defines color macros named like UNO::Game::CardColor enumerators; drop them.
+#undef BLACK
+#undef RED
+#undef GREEN
+#undef YELLOW
+#undef BLUE
 
 namespace {
 using nlohmann::json;
@@ -26,6 +36,7 @@ const Color kPanel{24, 34, 26, 255};
 const Color kFelt{31, 69, 45, 255};
 const Color kLime{216, 243, 106, 255};
 const Color kMuted{157, 171, 153, 255};
+const Color kBlack{0, 0, 0, 255};
 const Color kRed{233, 89, 84, 255};
 const Color kYellow{239, 201, 78, 255};
 const Color kGreen{83, 163, 108, 255};
@@ -52,7 +63,17 @@ std::string trimmed(std::string value) {
     return std::string(first, last);
 }
 
-std::string workerUrlFromIni(const std::filesystem::path &iniPath) {
+struct Settings {
+    std::string workerUrl = "wss://uno-club-matchmaker.archlinuxkid99.workers.dev/match";
+    bool musicEnabled = true;
+    bool effectsEnabled = true;
+    float sfxVolume = 0.9f;
+    float musicVolume = 0.16f;
+    float voiceVolume = 1.0f;
+};
+
+std::map<std::string, std::string> iniValues(const std::filesystem::path &iniPath) {
+    std::map<std::string, std::string> values;
     std::ifstream ini(iniPath);
     std::string section;
     std::string line;
@@ -68,13 +89,31 @@ std::string workerUrlFromIni(const std::filesystem::path &iniPath) {
         if (equals == std::string::npos) continue;
         std::string key = trimmed(line.substr(0, equals));
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        if (section == "network" && key == "worker_url") return trimmed(line.substr(equals + 1));
+        values[section + "." + key] = trimmed(line.substr(equals + 1));
     }
-    return {};
+    return values;
 }
 
-std::string configuredWorkerUrl() {
-    const std::string fallback = "wss://uno-club-matchmaker.archlinuxkid99.workers.dev/match";
+bool parseBoolSetting(const std::string &value, bool fallback) {
+    std::string lowered = value;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (lowered == "true" || lowered == "1" || lowered == "yes" || lowered == "on") return true;
+    if (lowered == "false" || lowered == "0" || lowered == "no" || lowered == "off") return false;
+    return fallback;
+}
+
+float parseFloatSetting(const std::string &value, float fallback) {
+    try {
+        const float parsed = std::stof(value);
+        return std::isfinite(parsed) ? std::clamp(parsed, 0.0f, 1.5f) : fallback;
+    } catch (...) {
+        return fallback;
+    }
+}
+
+Settings loadSettings() {
+    Settings settings;
+    std::map<std::string, std::string> merged;
     std::vector<std::filesystem::path> candidates;
 #ifdef _WIN32
     if (const char *appData = std::getenv("APPDATA"))
@@ -88,10 +127,19 @@ std::string configuredWorkerUrl() {
     candidates.emplace_back(std::filesystem::path(UNO_INSTALL_SYSCONFDIR) / "uno-club" / "uno.ini");
 #endif
     for (const auto &candidate : candidates) {
-        const std::string value = workerUrlFromIni(candidate);
-        if (!value.empty()) return value;
+        for (const auto &[key, value] : iniValues(candidate)) {
+            if (!value.empty() && merged.find(key) == merged.end()) merged[key] = value;
+        }
     }
-    return fallback;
+    if (const auto found = merged.find("network.worker_url"); found != merged.end() && !found->second.empty()) {
+        settings.workerUrl = found->second;
+    }
+    if (const auto found = merged.find("audio.music_enabled"); found != merged.end()) settings.musicEnabled = parseBoolSetting(found->second, settings.musicEnabled);
+    if (const auto found = merged.find("audio.effects_enabled"); found != merged.end()) settings.effectsEnabled = parseBoolSetting(found->second, settings.effectsEnabled);
+    if (const auto found = merged.find("audio.sfx_volume"); found != merged.end()) settings.sfxVolume = parseFloatSetting(found->second, settings.sfxVolume);
+    if (const auto found = merged.find("audio.music_volume"); found != merged.end()) settings.musicVolume = parseFloatSetting(found->second, settings.musicVolume);
+    if (const auto found = merged.find("audio.voice_volume"); found != merged.end()) settings.voiceVolume = parseFloatSetting(found->second, settings.voiceVolume);
+    return settings;
 }
 
 void text(Font font, const std::string &value, float x, float y, float size, Color color, float spacing = 0.5f) {
@@ -174,7 +222,7 @@ void drawBackground() {
     }
 }
 
-void drawBrand(Font font, Texture2D mic, Texture2D micOff, bool muted, int width, const char *onlineLabel) {
+void drawBrand(Font font, Texture2D mic, Texture2D micOff, bool muted, int width, const char *onlineLabel, float remoteLevel = 0.0f, float inputLevel = 0.0f) {
     DrawCircle(62, 47, 17, kLime);
     centeredText(font, "U", 62, 34, 22, Color{23, 31, 20, 255});
     text(font, "UNO", 88, 34, 19, WHITE, 1.5f);
@@ -191,10 +239,19 @@ void drawBrand(Font font, Texture2D mic, Texture2D micOff, bool muted, int width
     } else {
         text(font, muted ? "M" : "V", micRect.x + 11, micRect.y + 8, 13, muted ? kMuted : kLime);
     }
+    for (int i = 0; i < 4; ++i) {
+        const float threshold = 0.16f + static_cast<float>(i) * 0.2f;
+        const float barHeight = 4.0f + static_cast<float>(i) * 3.0f;
+        const float x = static_cast<float>(width - 96 + i * 8);
+        Color color = Fade(kMuted, 0.22f);
+        if (!muted && inputLevel > threshold) color = WHITE;
+        if (remoteLevel > threshold) color = kLime;
+        DrawRectangleRounded({x, 68.0f - barHeight, 4, barHeight}, 0.35f, 2, color);
+    }
 }
 
 void drawColorPicker(Font font, int selected, int width, int height) {
-    DrawRectangle(0, 0, width, height, Fade(BLACK, 0.72f));
+    DrawRectangle(0, 0, width, height, Fade(kBlack, 0.72f));
     Rectangle panel{width * .5f - 220, height * .5f - 142, 440, 284};
     DrawRectangleRounded(panel, .08f, 12, kPanel);
     DrawRectangleRoundedLinesEx(panel, .08f, 12, 1.2f, Fade(WHITE, .18f));
@@ -210,7 +267,7 @@ void drawColorPicker(Font font, int selected, int width, int height) {
     centeredText(font, "← → choose     A / ENTER confirm     B cancel", width * .5f, panel.y + 242, 10, kMuted, .3f);
 }
 
-void applyRemoteAction(uno::Game &game, const json &action) {
+std::string applyRemoteAction(uno::Game &game, const json &action) {
     const std::string kind = action.value("kind", "");
     const int player = action.value("player", -1);
     bool ok = false;
@@ -219,16 +276,28 @@ void applyRemoteAction(uno::Game &game, const json &action) {
     else if (kind == "pass") ok = game.pass(player);
     else if (kind == "uno") ok = game.callUno(player);
     if (!ok) std::cerr << "Ignored invalid peer action: " << action.dump() << '\n';
+    return ok ? kind : std::string{};
 }
 }
 
 int main(int argc, char **argv) {
-    std::string workerUrl = configuredWorkerUrl();
+    Settings settings = loadSettings();
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--worker" && i + 1 < argc) workerUrl = argv[++i];
+        if (arg == "--worker" && i + 1 < argc) settings.workerUrl = argv[++i];
+        else if (arg == "--no-music") settings.musicEnabled = false;
+        else if (arg == "--no-effects") settings.effectsEnabled = false;
+        else if (arg == "--music-volume" && i + 1 < argc) settings.musicVolume = parseFloatSetting(argv[++i], settings.musicVolume);
+        else if (arg == "--sfx-volume" && i + 1 < argc) settings.sfxVolume = parseFloatSetting(argv[++i], settings.sfxVolume);
+        else if (arg == "--voice-volume" && i + 1 < argc) settings.voiceVolume = parseFloatSetting(argv[++i], settings.voiceVolume);
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "UNO Club native client\n  --worker ws[s]://host/match  override the worker URL from uno.ini\n";
+            std::cout << "UNO Club native client\n"
+                         "  --worker ws[s]://host/match  override the worker URL from uno.ini\n"
+                         "  --no-music                   disable lobby/table music for this run\n"
+                         "  --no-effects                 disable sound effects for this run\n"
+                         "  --music-volume 0..1.5        override music volume\n"
+                         "  --sfx-volume 0..1.5          override sound-effect volume\n"
+                         "  --voice-volume 0..1.5        override remote voice volume\n";
             return 0;
         }
     }
@@ -249,6 +318,14 @@ int main(int argc, char **argv) {
 
     uno::Game game;
     VoiceChat voice;
+    voice.startPlayback();
+    voice.setEffectsEnabled(settings.effectsEnabled);
+    voice.setMusicEnabled(settings.musicEnabled);
+    voice.setSfxVolume(settings.sfxVolume);
+    voice.setMusicVolume(settings.musicVolume);
+    voice.setVoiceVolume(settings.voiceVolume);
+    GameAudio audio(voice);
+    audio.load([](const char *filename) { return assetPath((std::string("audio/") + filename).c_str()); });
     MatchClient match(voice);
     Screen screen = Screen::Lobby;
     std::string playerName = "Player";
@@ -262,38 +339,76 @@ int main(int argc, char **argv) {
     float toastTime = 0.0f;
     std::string toast;
     bool micMuted = false;
+    bool musicEnabled = settings.musicEnabled;
+    bool previousGameOver = false;
+    bool previousPeerConnected = false;
+    bool previousOpponentUno = false;
+    int previousCurrentPlayer = -1;
+    int previousPendingDraw = 0;
 
     auto showToast = [&](const std::string &value) { toast = value; toastTime = 2.3f; };
-    auto submitAction = [&](const json &action) {
+    auto submitAction = [&](const json &action) -> bool {
         const std::string kind = action.value("kind", "");
         bool ok = false;
         if (kind == "play") ok = game.play(action.value("player", -1), action.value("index", -1), action.value("color", 0));
         else if (kind == "draw") ok = game.draw(action.value("player", -1));
         else if (kind == "pass") ok = game.pass(action.value("player", -1));
         else if (kind == "uno") ok = game.callUno(action.value("player", -1));
-        if (!ok) { showToast("That move is not legal right now."); return; }
+        if (!ok) {
+            audio.play("error", 0.8f);
+            showToast("That move is not legal right now.");
+            return false;
+        }
+        if (kind == "play") audio.cardPlaced();
+        else if (kind == "draw") audio.cardSlid();
+        else if (kind == "pass") audio.play("card-slide", 0.55f);
+        else if (kind == "uno") audio.play("uno");
         match.sendGame({{"type", "action"}, {"action", action}});
+        return true;
     };
     auto startSearch = [&]() {
         match.leave();
         micMuted = false;
         voice.start();
-        match.connect(workerUrl, playerName);
+        audio.play("click");
+        match.connect(settings.workerUrl, playerName);
         screen = Screen::Queue;
         status = "Connecting to matchmaking…";
     };
     auto cancelSearch = [&]() {
         match.leave();
+        audio.play("back", 0.75f);
         gameStarted = false;
+        previousGameOver = false;
+        previousCurrentPlayer = -1;
+        previousPendingDraw = 0;
+        previousOpponentUno = false;
         screen = Screen::Lobby;
         status = "Search cancelled.";
     };
     auto leaveMatch = [&]() {
         match.leave();
+        audio.play("back", 0.75f);
         gameStarted = false;
         wildPicker = false;
+        previousGameOver = false;
+        previousCurrentPlayer = -1;
+        previousPendingDraw = 0;
+        previousOpponentUno = false;
         screen = Screen::Lobby;
         status = "Two seats. Shuffle up.";
+    };
+    auto toggleMic = [&]() {
+        micMuted = !micMuted;
+        match.setMuted(micMuted);
+        audio.play("mic-toggle", 0.75f);
+        showToast(micMuted ? "Microphone muted" : "Microphone live");
+    };
+    auto toggleMusic = [&]() {
+        musicEnabled = !musicEnabled;
+        voice.setMusicEnabled(musicEnabled);
+        audio.play(musicEnabled ? "confirm" : "back", 0.65f);
+        showToast(musicEnabled ? "Music on" : "Music off");
     };
 
     while (!WindowShouldClose()) {
@@ -306,6 +421,7 @@ int main(int argc, char **argv) {
             screen = Screen::Game;
             opponentName = match.opponentName();
             status = "Opponent found · setting up the peer connection";
+            audio.play("match-found");
         }
         if (match.queued() && screen == Screen::Queue) status = match.status();
         if (match.matched() && !gameStarted && match.channelOpen() && match.host()) {
@@ -313,6 +429,12 @@ int main(int argc, char **argv) {
             const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
             game.start(seed);
             gameStarted = true;
+            previousGameOver = false;
+            previousCurrentPlayer = -1;
+            previousPendingDraw = 0;
+            previousOpponentUno = false;
+            audio.play("shuffle");
+            audio.play("card-fan", 0.55f);
             match.sendGame({{"type", "start"}, {"seed", seed}});
         }
         for (const auto &message : match.takeGameMessages()) {
@@ -320,14 +442,46 @@ int main(int argc, char **argv) {
             if (type == "start" && match.player() == 1 && !gameStarted) {
                 game.start(message.value("seed", 0u));
                 gameStarted = true;
+                previousGameOver = false;
+                previousCurrentPlayer = -1;
+                previousPendingDraw = 0;
+                previousOpponentUno = false;
+                audio.play("shuffle");
+                audio.play("card-fan", 0.55f);
             } else if (type == "action" && message.contains("action") && gameStarted) {
-                applyRemoteAction(game, message["action"]);
+                const std::string kind = applyRemoteAction(game, message["action"]);
+                if (kind == "play") audio.cardPlaced(0.55f);
+                else if (kind == "draw") audio.cardSlid(0.55f);
+                else if (kind == "pass") audio.play("card-slide", 0.35f);
+                else if (kind == "uno") audio.play("uno", 0.75f);
             }
+        }
+        if (match.peerConnected() && !previousPeerConnected) audio.play("confirm", 0.75f);
+        previousPeerConnected = match.peerConnected();
+        if (gameStarted && match.player() >= 0) {
+            const auto snap = game.snapshot(match.player());
+            if (!previousGameOver && snap.gameOver) {
+                audio.play(snap.winner == match.player() ? "win" : "lose");
+            }
+            if (previousCurrentPlayer >= 0 && previousCurrentPlayer != match.player() && snap.currentPlayer == match.player() && !snap.gameOver) {
+                audio.play("select", 0.45f);
+            }
+            if (snap.pendingDraw > previousPendingDraw) audio.play("chip", 0.75f);
+            previousGameOver = snap.gameOver;
+            previousCurrentPlayer = snap.currentPlayer;
+            previousPendingDraw = snap.pendingDraw;
+            previousOpponentUno = snap.opponentUno;
         }
         if (match.matched() && match.peerConnected() && !gameStarted) status = "Peer connected · waiting for the game table";
         if (screen == Screen::Game && !match.matched()) {
+            const bool hadGame = gameStarted;
             screen = Screen::Lobby;
             gameStarted = false;
+            previousGameOver = false;
+            previousCurrentPlayer = -1;
+            previousPendingDraw = 0;
+            previousOpponentUno = false;
+            if (hadGame) audio.play("back", 0.6f);
             status = match.status();
         }
 
@@ -342,6 +496,9 @@ int main(int argc, char **argv) {
         const bool confirmPressed = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || aPressed;
         const bool escapePressed = IsKeyPressed(KEY_ESCAPE);
         const bool cancelPressed = escapePressed || bPressed;
+        const bool musicPressed = (screen != Screen::Lobby && IsKeyPressed(KEY_N)) ||
+            (gamepad && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_MIDDLE_LEFT));
+        if (musicPressed) toggleMusic();
 
         if (screen == Screen::Lobby) {
             if (IsKeyPressed(KEY_BACKSPACE) && !playerName.empty()) playerName.pop_back();
@@ -355,39 +512,52 @@ int main(int argc, char **argv) {
             if (cancelPressed) cancelSearch();
         } else if (screen == Screen::Game && gameStarted) {
             const auto view = game.snapshot(match.player());
+            auto moveSelected = [&](int delta) {
+                if (view.hand.empty() || delta == 0) return;
+                const int size = static_cast<int>(view.hand.size());
+                const int next = (selectedCard + delta) % size;
+                selectedCard = next < 0 ? next + size : next;
+                audio.play("navigate", 0.45f);
+            };
+            auto moveWild = [&](int delta) {
+                wildSelected = (wildSelected + delta) % 4;
+                if (wildSelected < 0) wildSelected += 4;
+                audio.play("navigate", 0.5f);
+            };
             if (wildPicker) {
-                if (leftPressed) wildSelected = (wildSelected + 3) % 4;
-                if (rightPressed) wildSelected = (wildSelected + 1) % 4;
-                if (cancelPressed) wildPicker = false;
-                if (confirmPressed) {
-                    submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}});
+                if (leftPressed) moveWild(-1);
+                if (rightPressed) moveWild(1);
+                if (cancelPressed) {
+                    wildPicker = false;
+                    audio.play("back", 0.65f);
+                }
+                if (confirmPressed && submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}})) {
+                    audio.play("confirm", 0.45f);
                     wildPicker = false;
                 }
             } else if (!view.gameOver) {
-                if (leftPressed && !view.hand.empty()) selectedCard = (selectedCard - 1 + static_cast<int>(view.hand.size())) % static_cast<int>(view.hand.size());
-                if (rightPressed && !view.hand.empty()) selectedCard = (selectedCard + 1) % static_cast<int>(view.hand.size());
+                if (leftPressed) moveSelected(-1);
+                if (rightPressed) moveSelected(1);
                 if ((aPressed || IsKeyPressed(KEY_ENTER)) && view.currentPlayer == match.player() && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
                     const Card &card = view.hand[selectedCard];
-                    if (card.mColor == UNO::Game::CardColor::BLACK) wildPicker = true;
-                    else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
+                    if (card.mColor == UNO::Game::CardColor::BLACK) {
+                        wildPicker = true;
+                        audio.play("wild-open");
+                    } else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
                 }
                 if ((bPressed || IsKeyPressed(KEY_SPACE)) && view.currentPlayer == match.player()) {
                     if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", match.player()}});
                     else submitAction({{"kind", "draw"}, {"player", match.player()}});
                 }
                 if ((xPressed || IsKeyPressed(KEY_U)) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", match.player()}});
-                if (yPressed || IsKeyPressed(KEY_M)) {
-                    micMuted = !micMuted;
-                    match.setMuted(micMuted);
-                    showToast(micMuted ? "Microphone muted" : "Microphone live");
-                }
+                if (yPressed || IsKeyPressed(KEY_M)) toggleMic();
             }
             if (escapePressed) leaveMatch();
             if (gamepad) {
                 const float axis = GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_X);
                 const int dir = axis > .65f ? 1 : axis < -.65f ? -1 : 0;
                 if (dir && controllerRepeat <= 0 && !wildPicker && !view.hand.empty()) {
-                    selectedCard = (selectedCard + dir + static_cast<int>(view.hand.size())) % static_cast<int>(view.hand.size());
+                    moveSelected(dir);
                     controllerRepeat = .18f;
                 }
                 controllerRepeat -= dt;
@@ -398,8 +568,10 @@ int main(int argc, char **argv) {
                     Rectangle choice{sw * .5f - 183 + color * 91.0f, sh * .5f - 19, 67, 67};
                     if (CheckCollisionPointRec(mouse, choice)) {
                         wildSelected = color;
-                        submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}});
-                        wildPicker = false;
+                        if (submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}})) {
+                            audio.play("confirm", 0.45f);
+                            wildPicker = false;
+                        }
                         break;
                     }
                 }
@@ -418,8 +590,10 @@ int main(int argc, char **argv) {
                     if (CheckCollisionPointRec(mouse, r)) {
                         selectedCard = i;
                         const Card &card = view.hand[i];
-                        if (card.mColor == UNO::Game::CardColor::BLACK) wildPicker = true;
-                        else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
+                        if (card.mColor == UNO::Game::CardColor::BLACK) {
+                            wildPicker = true;
+                            audio.play("wild-open");
+                        } else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
                         break;
                     }
                 }
@@ -433,17 +607,14 @@ int main(int argc, char **argv) {
                 Rectangle leaveRect{sw - 142.0f, 24.0f, 112.0f, 34.0f};
                 if (CheckCollisionPointRec(mouse, leaveRect)) leaveMatch();
                 Rectangle micRect{sw - 51.0f, 29.0f, 34.0f, 34.0f};
-                if (CheckCollisionPointRec(mouse, micRect)) {
-                    micMuted = !micMuted;
-                    match.setMuted(micMuted);
-                }
+                if (CheckCollisionPointRec(mouse, micRect)) toggleMic();
             }
         }
 
         BeginDrawing();
         drawBackground();
         const char *onlineLabel = screen == Screen::Lobby ? "TABLE OPEN" : screen == Screen::Queue ? "SEARCHING" : "IN A MATCH";
-        drawBrand(font, micIcon, micOffIcon, micMuted || !match.voiceAvailable(), sw, onlineLabel);
+        drawBrand(font, micIcon, micOffIcon, micMuted || !match.voiceAvailable(), sw, onlineLabel, match.remoteLevel(), micMuted ? 0.0f : match.inputLevel());
 
         if (screen == Screen::Lobby) {
             const float top = sh > 720 ? 190.0f : 125.0f;
@@ -473,7 +644,7 @@ int main(int argc, char **argv) {
             const std::array<float, 4> angle{-18, -6, 8, 20};
             for (int i = 0; i < 4; ++i) {
                 Rectangle card{centerX - cw * .5f + (i - 1.5f) * cw * .55f, centerY - ch * .5f + (i == 1 || i == 2 ? 9.0f : 0.0f), cw, ch};
-                DrawRectanglePro({card.x, card.y, card.width, card.height}, {0, 0}, angle[i], Fade(BLACK, .24f));
+                DrawRectanglePro({card.x, card.y, card.width, card.height}, {0, 0}, angle[i], Fade(kBlack, .24f));
                 drawCard(font, card, artCards[i], false);
             }
             Rectangle tag{artX + 16, artY + artH * .22f, 142, 32};
@@ -566,7 +737,7 @@ int main(int argc, char **argv) {
                     submitAction({{"kind", "draw"}, {"player", match.player()}});
                 if (view.drewThisTurn && view.currentPlayer == match.player() && button(font, actionRect, "Pass turn  B", true, true))
                     submitAction({{"kind", "pass"}, {"player", match.player()}});
-                text(font, "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC", 57, sh - 12, 9, kMuted, .6f);
+                text(font, "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC     N MUSIC", 57, sh - 12, 9, kMuted, .6f);
                 if (view.gameOver) {
                     Rectangle again{sw * .5f - 95, table.y + table.height * .47f, 190, 46};
                     if (button(font, again, "Back to lobby", true) || confirmPressed) leaveMatch();
@@ -582,7 +753,7 @@ int main(int argc, char **argv) {
 
         if (toastTime > 0) {
             const Vector2 size = MeasureTextEx(font, toast.c_str(), 13, .5f);
-            Rectangle box{sw * .5f - size.x * .5f - 18, sh - 74, size.x + 36, 40};
+            Rectangle box{sw * .5f - size.x * .5f - 18.0f, static_cast<float>(sh - 74), size.x + 36.0f, 40.0f};
             DrawRectangleRounded(box, .25f, 8, Color{231, 240, 218, 245});
             text(font, toast, box.x + 18, box.y + 12, 13, Color{26, 34, 24, 255});
         }
@@ -595,6 +766,7 @@ int main(int argc, char **argv) {
     }
 
     match.leave();
+    voice.shutdown();
     if (micIcon.id) UnloadTexture(micIcon);
     if (micOffIcon.id) UnloadTexture(micOffIcon);
     if (ownsFont) UnloadFont(font);

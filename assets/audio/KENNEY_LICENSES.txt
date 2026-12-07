@@ -1,0 +1,26 @@
+Bundled audio assets
+======================
+
+Game sound effects and UI sounds in this directory are selected OGG files from
+the following CC0 packs by Kenney (Kenney Vleugels), transcoded to mono WAV
+for reliable decoding with the bundled native miniaudio decoder. No trimming
+or other editorial changes were made:
+
+- Casino Audio (1.1): card handling and chip sounds.
+- Interface Sounds (1.0): clicks, confirmation, back, error, UNO, wild-card,
+  and microphone-toggle sounds.
+- Music Jingles: pizzicato and saxophone win/lose stings.
+- Music Loops (1.1): "Wacky Waiting" lobby/table music loop.
+
+License: Creative Commons Zero (CC0 1.0 Universal)
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The Kenney packs state that the assets may be used in personal and commercial
+projects and that credit is not mandatory. Credit is nevertheless provided
+here and in the project README as a courtesy.
+
+Source pages:
+- https://kenney.nl/assets/casino-audio
+- https://kenney.nl/assets/interface-sounds
+- https://kenney.nl/assets/music-jingles
+- https://kenney.nl/assets/category:Audio

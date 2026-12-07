@@ -7,9 +7,9 @@ A two-player native desktop UNO game. **The game is not a browser game or WebAss
 - **C++17 game and rules:** based on the reusable card/deck implementation in [Gusabary/UNO](https://github.com/Gusabary/UNO), MIT licensed. Its `Card` matching rules and `Deck` construction are retained; the seeded shuffle was changed to a cross-standard-library Fisher–Yates shuffle so both native peers can reproduce the same deal. The turn engine and raylib UI are this project’s C++ code. The upstream MIT license is kept at `third_party/Gusabary_UNO/LICENSE`.
 - **Native rendering and input:** [raylib](https://www.raylib.com/), including its native gamepad API. [NanoSVG](https://github.com/memononen/nanosvg) rasterizes the bundled Lucide SVG icons for raylib.
 - **Peer communication/signaling client:** [libdatachannel](https://github.com/paullouisageneau/libdatachannel) for WebRTC DataChannels, audio tracks, ICE, and the matchmaking WebSocket.
-- **Voice:** miniaudio for microphone/speaker devices and Opus for encoding/decoding 20 ms voice frames. Voice is sent as encrypted WebRTC Opus/RTP; game actions use the WebRTC DataChannel.
+- **Voice and game audio:** one native miniaudio playback device mixes encrypted WebRTC Opus voice (20 ms frames via libdatachannel/DTLS-SRTP), polyphonic card/UI sound effects, win/lose stings, and a quiet looping lobby/table track. Microphone audio uses Opus voice mode with DTX/FEC plus a gentle native high-pass, noise gate, and limiter. Music pauses while the microphone transport is live so speakers do not bleed music into the opponent's headset feed; effects duck during voice. Game actions use the WebRTC DataChannel.
 - **Matchmaking:** a Cloudflare Worker + Durable Object in `worker/`. It pairs queued players, relays WebRTC offer/answer/ICE messages, and optionally requests short-lived Cloudflare TURN credentials. It does not run UNO rules or render the game.
-- **Open assets:** Space Grotesk (SIL Open Font License) and Lucide microphone icons (ISC). Their licenses and source notes are in `assets/` and `third_party/`.
+- **Open assets:** Space Grotesk (SIL Open Font License), Lucide microphone icons (ISC), and Kenney CC0 audio (downloaded from kenney.nl and transcoded to mono WAV for reliable miniaudio decoding). Their licenses and source notes are in `assets/` and `third_party/`.
 
 ## Build the native C++ game
 
@@ -20,13 +20,13 @@ cmake -S . -B build -DUNO_BUILD_CLIENT=ON
 cmake --build build --config Release
 ```
 
-Run the resulting `uno_club` executable. CMake copies the bundled font, icons, and `uno.ini` beside it. The INI defaults to your deployed Worker; edit `uno.ini` to change it, or pass `--worker URL` to override it for one run.
+Run the resulting `uno_club` executable. CMake copies the bundled font, icons, audio, and `uno.ini` beside it. The INI defaults to your deployed Worker; edit `uno.ini` to change it, or pass `--worker URL` to override it for one run. The same file has an `[audio]` section (`music_enabled`, `effects_enabled`, `sfx_volume`, `music_volume`, `voice_volume`); `--no-music`, `--no-effects`, `--music-volume`, `--sfx-volume`, and `--voice-volume` override those values for one run.
 
 On Windows, libdatachannel uses OpenSSL; with vcpkg, install it and pass the vcpkg toolchain to CMake:
 
 ```powershell
 vcpkg install openssl:x64-windows
-cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=C:/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=C:/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_INSTALLED_DIR=C:/path/to/vcpkg/installed -DVCPKG_TARGET_TRIPLET=x64-windows
 ```
 
 The rules engine can be built and tested separately without fetching the rendering, WebRTC, and audio libraries:
@@ -99,6 +99,7 @@ The TURN key token needs permission to generate TURN credentials. See [Cloudflar
 | Draw / pass | Space / click button | B (east face button) |
 | Call UNO | U / click button | X (west face button) |
 | Mute microphone | M / click mic icon | Y (north face button) |
+| Music on/off | N while queued/in a match | Back (middle-left) |
 | Leave match / cancel queue | Esc | B while queued; Esc in match |
 | Choose wild color | Left / Right, Enter | D-pad, A |
 
@@ -109,7 +110,7 @@ Raylib’s standard gamepad mapping is used. This is intended to work with Xbox 
 - This first version is a two-player, peer-hosted match. Both clients run the C++ rules engine from the host’s match seed and replay validated actions over an ordered WebRTC DataChannel. The Worker never sees the deck or game state.
 - The reused card-matching rules allow stacking +2/+4 draw cards. The UNO call is tracked/displayed, but the missed-UNO challenge/penalty is not implemented yet.
 - Because this is peer-to-peer rather than a trusted authoritative game server, a modified client can cheat; it is intended for casual play, not ranked/tournament play. The Worker queue is currently open; add authentication/rate limits before operating a public service. TURN API tokens stay on the Worker, but short-lived TURN credentials are intentionally handed to matched clients.
-- Each player must allow microphone access at the operating-system level. Mute is local. Headphones are recommended because native microphone/speaker audio is not echo-cancelled by this build.
+- Each player must allow microphone access at the operating-system level. Mute is local. Headphones are recommended because native microphone/speaker audio is not echo-cancelled by this build; music pauses automatically while voice is live, and the small level meter by the mic icon shows local input (white) and opponent voice (green).
 - WebRTC media is DTLS-SRTP encrypted. Offer/answer and ICE metadata pass through the Cloudflare Worker; gameplay and voice stay peer-to-peer (or relay through TURN if needed).
 
 ## Third-party licenses and assets
@@ -122,6 +123,7 @@ Raylib’s standard gamepad mapping is used. This is intended to work with Xbox 
 - miniaudio: public domain / MIT alternatives; source: [mackron/miniaudio](https://github.com/mackron/miniaudio).
 - Space Grotesk: SIL Open Font License 1.1; source: [Google Fonts](https://github.com/google/fonts/tree/main/ofl/spacegrotesk).
 - Mic and mic-off SVGs: Lucide ISC license; source: [lucide-icons/lucide](https://github.com/lucide-icons/lucide).
+- Bundled WAV sound effects/music in `assets/audio/`: selected Kenney Casino Audio, Interface Sounds, Music Jingles, and Music Loops files, CC0 1.0; see `assets/audio/KENNEY_LICENSES.txt` and [kenney.nl](https://kenney.nl/assets/category:Audio).
 - nlohmann/json: MIT; fetched by CMake.
 
 UNO is a trademark of Mattel. This is an independent fan project and is not affiliated with or endorsed by Mattel.

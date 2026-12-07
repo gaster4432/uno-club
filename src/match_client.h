@@ -34,6 +34,8 @@ public:
     bool muted() const { return mVoice.muted(); }
     bool voiceAvailable() const { return mVoice.available(); }
     bool remoteVoice() const { return mVoice.remoteVoice(); }
+    float remoteLevel() const { return mVoice.remoteLevel(); }
+    float inputLevel() const { return mVoice.inputLevel(); }
     void tickVoice() { mVoice.tick(); }
 
 private:

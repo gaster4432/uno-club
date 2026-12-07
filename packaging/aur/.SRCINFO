@@ -1,0 +1,20 @@
+pkgbase = uno-club
+	pkgdesc = Native C++ online UNO with WebRTC voice and Steam Deck controller support
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/gaster4432/uno-club
+	arch = x86_64
+	license = MIT
+	makedepends = cmake
+	makedepends = git
+	makedepends = ninja
+	source = uno-club::git+https://github.com/gaster4432/uno-club.git#tag=v0.1.0
+	sha256sums = SKIP
+
+pkgname = uno-club
+	depends = alsa-lib
+	depends = libdatachannel
+	depends = nlohmann-json
+	depends = opus
+	depends = raylib
+	backup = etc/uno-club/uno.ini

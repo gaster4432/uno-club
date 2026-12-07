@@ -19,7 +19,7 @@ jobs:
             artifact: uno-club-windows-x64.zip
           - os: ubuntu-24.04
             name: linux-x64
-            artifact: uno-club-linux-x64.zip
+            artifact: uno-club-linux-x64.tar.gz
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.name }}
     steps:
@@ -39,7 +39,7 @@ jobs:
       - name: Configure Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DUNO_BUILD_CLIENT=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DUNO_BUILD_CLIENT=ON -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_INSTALLED_DIR="$env:VCPKG_INSTALLATION_ROOT/installed" -DVCPKG_TARGET_TRIPLET=x64-windows
 
       - name: Configure Linux
         if: runner.os == 'Linux'
