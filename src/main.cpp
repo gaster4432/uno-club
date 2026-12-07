@@ -47,6 +47,36 @@ const std::array<const char *, 16> kLabels{"0", "1", "2", "3", "4", "5", "6", "7
 
 enum class Screen { Lobby, Queue, Game };
 
+float clamp01(float value) { return value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value; }
+float easeOutCubic(float value) {
+    value = clamp01(value);
+    const float inverse = 1.0f - value;
+    return 1.0f - inverse * inverse * inverse;
+}
+float smooth01(float value) {
+    value = clamp01(value);
+    return value * value * (3.0f - 2.0f * value);
+}
+Rectangle lerpRect(const Rectangle &from, const Rectangle &to, float amount) {
+    return {from.x + (to.x - from.x) * amount,
+            from.y + (to.y - from.y) * amount,
+            from.width + (to.width - from.width) * amount,
+            from.height + (to.height - from.height) * amount};
+}
+
+// Short-lived visual-only card flights (played cards, drawn cards, dealing).
+struct FlyingCard {
+    Card card{};
+    bool faceUp = false;
+    bool landsOnTop = false;
+    Rectangle from{};
+    Rectangle to{};
+    float age = 0.0f;
+    float delay = 0.0f;
+    float duration = 0.38f;
+    float arc = 18.0f;
+};
+
 std::string assetPath(const char *file) {
     const auto executableAsset = std::filesystem::path(GetApplicationDirectory()) / "assets" / file;
     if (std::filesystem::exists(executableAsset)) return executableAsset.string();
@@ -155,6 +185,7 @@ void centeredText(Font font, const std::string &value, float centerX, float y, f
 bool button(Font font, Rectangle rect, const char *label, bool primary, bool enabled = true) {
     const Vector2 mouse = GetMousePosition();
     const bool hover = enabled && CheckCollisionPointRec(mouse, rect);
+    if (hover) rect.y -= 1.0f;
     Color fill = primary ? kLime : Color{245, 248, 236, 22};
     Color outline = primary ? kLime : Color{236, 244, 224, 52};
     if (!enabled) fill = Fade(fill, 0.35f);
@@ -202,7 +233,7 @@ void drawCard(Font font, Rectangle rect, const Card &card, bool selected, int ac
     if (selected) DrawRectangleRoundedLinesEx({rect.x - 1, rect.y - 1, rect.width + 2, rect.height + 2}, radius, 10, 2.0f, kLime);
 }
 
-void drawCardBack(Rectangle rect, bool small = false) {
+void drawCardBack(Font font, Rectangle rect, bool small = false) {
     DrawRectangleRounded({rect.x + 2, rect.y + 3, rect.width, rect.height}, 0.14f, 8, Color{0, 0, 0, 75});
     DrawRectangleRounded(rect, 0.14f, 8, Color{240, 240, 221, 255});
     const Rectangle inset{rect.x + 4, rect.y + 4, rect.width - 8, rect.height - 8};
@@ -210,7 +241,7 @@ void drawCardBack(Rectangle rect, bool small = false) {
     DrawRectangleRoundedLinesEx({inset.x + 3, inset.y + 3, inset.width - 6, inset.height - 6}, 0.14f, 8, 1.0f, Fade(WHITE, 0.42f));
     if (!small) {
         DrawEllipse(static_cast<int>(rect.x + rect.width * .5f), static_cast<int>(rect.y + rect.height * .5f), rect.width * .34f, rect.height * .25f, Color{235, 70, 65, 255});
-        DrawText("UNO", static_cast<int>(rect.x + rect.width * .22f), static_cast<int>(rect.y + rect.height * .42f), static_cast<int>(rect.width * .3f), WHITE);
+        centeredText(font, "UNO", rect.x + rect.width * .5f, rect.y + rect.height * .42f, std::max(8.0f, rect.width * .3f), WHITE, 0.0f);
     }
 }
 
@@ -251,9 +282,10 @@ void drawBrand(Font font, Texture2D mic, Texture2D micOff, bool muted, int width
     }
 }
 
-void drawColorPicker(Font font, int selected, int width, int height) {
-    DrawRectangle(0, 0, width, height, Fade(kBlack, 0.72f));
-    Rectangle panel{width * .5f - 220, height * .5f - 142, 440, 284};
+void drawColorPicker(Font font, int selected, int width, int height, float openAmount = 1.0f) {
+    const float amount = smooth01(openAmount);
+    DrawRectangle(0, 0, width, height, Fade(kBlack, 0.72f * amount));
+    Rectangle panel{width * .5f - 220, height * .5f - 142 + (1.0f - amount) * 16.0f, 440, 284};
     DrawRectangleRounded(panel, .08f, 12, kPanel);
     DrawRectangleRoundedLinesEx(panel, .08f, 12, 1.2f, Fade(WHITE, .18f));
     text(font, "WILD CARD", panel.x + 34, panel.y + 28, 11, kLime, 1.4f);
@@ -303,7 +335,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIGHDPI);
     InitWindow(1280, 800, "UNO CLUB · play together");
     SetTargetFPS(60);
     SetExitKey(KEY_NULL);
@@ -311,11 +343,14 @@ int main(int argc, char **argv) {
     bool ownsFont = false;
     const std::string fontFile = assetPath("SpaceGrotesk-wght.ttf");
     if (FileExists(fontFile.c_str())) {
-        Font loaded = LoadFontEx(fontFile.c_str(), 64, nullptr, 0);
+        Font loaded = LoadFontEx(fontFile.c_str(), 128, nullptr, 0);
         if (loaded.texture.id) { font = loaded; ownsFont = true; }
     }
+    if (font.texture.id) SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
     Texture2D micIcon = loadSvgTexture(assetPath("mic.svg"), 64);
+    if (micIcon.id) SetTextureFilter(micIcon, TEXTURE_FILTER_BILINEAR);
     Texture2D micOffIcon = loadSvgTexture(assetPath("mic-off.svg"), 64);
+    if (micOffIcon.id) SetTextureFilter(micOffIcon, TEXTURE_FILTER_BILINEAR);
 
     uno::Game game;
     VoiceChat voice;
@@ -348,8 +383,33 @@ int main(int argc, char **argv) {
     bool previousOpponentUno = false;
     int previousCurrentPlayer = -1;
     int previousPendingDraw = 0;
+    std::vector<FlyingCard> flyingCards;
+    std::vector<float> cardLift;
+    Card displayTop{};
+    bool hasDisplayTop = false;
+    Card previousSnapshotTop{};
+    bool hasPreviousSnapshotTop = false;
+    bool topAnimPending = false;
+    int topAnimActor = -1;
+    int lastHandSize = -1;
+    int lastOpponentCards = -1;
+    bool dealSpawned = false;
+    float wildPickerAge = 0.0f;
+    float toastAge = 0.0f;
 
-    auto showToast = [&](const std::string &value) { toast = value; toastTime = 2.3f; };
+    auto resetCardAnimations = [&]() {
+        flyingCards.clear();
+        cardLift.clear();
+        hasDisplayTop = false;
+        hasPreviousSnapshotTop = false;
+        topAnimPending = false;
+        topAnimActor = -1;
+        lastHandSize = -1;
+        lastOpponentCards = -1;
+        dealSpawned = false;
+        wildPickerAge = 0.0f;
+    };
+    auto showToast = [&](const std::string &value) { toast = value; toastTime = 2.3f; toastAge = 0.0f; };
     auto submitAction = [&](const json &action) -> bool {
         const std::string kind = action.value("kind", "");
         bool ok = false;
@@ -390,6 +450,7 @@ int main(int argc, char **argv) {
         previousCurrentPlayer = -1;
         previousPendingDraw = 0;
         previousOpponentUno = false;
+        resetCardAnimations();
         screen = Screen::Lobby;
         status = "Search cancelled.";
     };
@@ -405,6 +466,7 @@ int main(int argc, char **argv) {
         previousCurrentPlayer = -1;
         previousPendingDraw = 0;
         previousOpponentUno = false;
+        resetCardAnimations();
         screen = Screen::Lobby;
         status = "Two seats. Shuffle up.";
     };
@@ -431,6 +493,7 @@ int main(int argc, char **argv) {
         previousCurrentPlayer = -1;
         previousPendingDraw = 0;
         previousOpponentUno = false;
+        resetCardAnimations();
         std::random_device random;
         const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
         game.start(seed);
@@ -447,7 +510,9 @@ int main(int argc, char **argv) {
         const float dt = GetFrameTime();
         match.update();
         match.tickVoice();
-        if (toastTime > 0) toastTime -= dt;
+        if (toastTime > 0) { toastTime -= dt; toastAge += dt; }
+        if (wildPicker) wildPickerAge += dt;
+        else wildPickerAge = 0.0f;
         const int viewerPlayer = cpuMode ? 0 : match.player();
 
         if (match.matched() && screen != Screen::Game) {
@@ -466,6 +531,7 @@ int main(int argc, char **argv) {
             previousCurrentPlayer = -1;
             previousPendingDraw = 0;
             previousOpponentUno = false;
+            resetCardAnimations();
             audio.play("shuffle");
             audio.play("card-fan", 0.55f);
             match.sendGame({{"type", "start"}, {"seed", seed}});
@@ -479,6 +545,7 @@ int main(int argc, char **argv) {
                 previousCurrentPlayer = -1;
                 previousPendingDraw = 0;
                 previousOpponentUno = false;
+                resetCardAnimations();
                 audio.play("shuffle");
                 audio.play("card-fan", 0.55f);
             } else if (type == "action" && message.contains("action") && gameStarted) {
@@ -493,6 +560,14 @@ int main(int argc, char **argv) {
         previousPeerConnected = match.peerConnected();
         if (gameStarted && viewerPlayer >= 0) {
             const auto snap = game.snapshot(viewerPlayer);
+            if (!hasPreviousSnapshotTop) {
+                previousSnapshotTop = snap.top;
+                hasPreviousSnapshotTop = true;
+            } else if (snap.top != previousSnapshotTop) {
+                topAnimPending = true;
+                topAnimActor = previousCurrentPlayer;
+                previousSnapshotTop = snap.top;
+            }
             if (!previousGameOver && snap.gameOver) {
                 audio.play(snap.winner == viewerPlayer ? "win" : "lose");
             }
@@ -535,6 +610,7 @@ int main(int argc, char **argv) {
             previousCurrentPlayer = -1;
             previousPendingDraw = 0;
             previousOpponentUno = false;
+            if (hadGame) resetCardAnimations();
             if (hadGame) audio.play("back", 0.6f);
             status = match.status();
         }
@@ -620,7 +696,7 @@ int main(int argc, char **argv) {
             const Vector2 mouse = GetMousePosition();
             if (wildPicker && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 for (int color = 0; color < 4; ++color) {
-                    Rectangle choice{sw * .5f - 183 + color * 91.0f, sh * .5f - 19, 67, 67};
+                    Rectangle choice{sw * .5f - 183 + color * 91.0f, sh * .5f - 19 + (1.0f - smooth01(wildPickerAge / 0.18f)) * 16.0f, 67, 67};
                     if (CheckCollisionPointRec(mouse, choice)) {
                         wildSelected = color;
                         if (submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", wildSelected}})) {
@@ -700,7 +776,7 @@ int main(int argc, char **argv) {
             const float centerX = artX + artW * .5f, centerY = artY + artH * .48f;
             const std::array<float, 4> angle{-18, -6, 8, 20};
             for (int i = 0; i < 4; ++i) {
-                Rectangle card{centerX - cw * .5f + (i - 1.5f) * cw * .55f, centerY - ch * .5f + (i == 1 || i == 2 ? 9.0f : 0.0f), cw, ch};
+                Rectangle card{centerX - cw * .5f + (i - 1.5f) * cw * .55f, centerY - ch * .5f + (i == 1 || i == 2 ? 9.0f : 0.0f) + static_cast<float>(std::sin(GetTime() * 1.6 + i * 1.1) * 4.0), cw, ch};
                 DrawRectanglePro({card.x, card.y, card.width, card.height}, {0, 0}, angle[i], Fade(kBlack, .24f));
                 drawCard(font, card, artCards[i], false);
             }
@@ -741,20 +817,78 @@ int main(int argc, char **argv) {
                 centeredText(font, "Peer connection ready · waiting for the host to shuffle", sw * .5f, sh * .5f, 14, kMuted);
             } else {
                 const auto view = game.snapshot(viewerPlayer);
+                const Rectangle deckRect{sw * .5f - 155, table.y + 132, 76, 110};
+                const Rectangle topRect{sw * .5f + 40, table.y + 125, 86, 123};
+                const float cardW = std::min(84.0f, (sw - 100.0f) / std::max<std::size_t>(1, std::min<std::size_t>(view.hand.size(), 7)));
+                const float cardH = cardW * 1.43f;
+                const float available = sw - 98.0f;
+                const float gap = view.hand.size() > 1 ? std::min(cardW - 21.0f, (available - cardW) / (view.hand.size() - 1)) : 0.0f;
+                const float total = cardW + gap * (view.hand.size() > 0 ? view.hand.size() - 1 : 0);
+                const float startX = (sw - total) * .5f;
+                const float handY = sh - cardH - 31;
+                auto handRectFor = [&](int index) {
+                    return Rectangle{startX + index * gap, handY, cardW, cardH};
+                };
+                auto opponentRectFor = [&](int index) {
+                    const int shownNow = std::min(view.opponentCards, 8);
+                    return Rectangle{table.x + table.width * .5f - shownNow * 15 + index * 17.0f, table.y + 17, 30, 42};
+                };
+                if (!hasDisplayTop) {
+                    displayTop = view.top;
+                    hasDisplayTop = true;
+                }
+                if (topAnimPending) {
+                    for (std::size_t i = flyingCards.size(); i > 0; --i) {
+                        if (flyingCards[i - 1].landsOnTop) {
+                            displayTop = flyingCards[i - 1].card;
+                            flyingCards[i - 1] = flyingCards.back();
+                            flyingCards.pop_back();
+                        }
+                    }
+                    if (displayTop != view.top) {
+                        const Rectangle from = topAnimActor == viewerPlayer
+                            ? Rectangle{sw * .5f - cardW * .5f, handY, cardW, cardH}
+                            : Rectangle{sw * .5f - 30, table.y + 17, 60, 84};
+                        flyingCards.push_back({view.top, true, true, from, topRect, 0.0f, 0.0f, 0.38f, 22.0f});
+                    }
+                    topAnimPending = false;
+                }
+                if (!dealSpawned) {
+                    const int shownNow = std::min(view.opponentCards, 8);
+                    for (int i = 0; i < shownNow; ++i) {
+                        flyingCards.push_back({Card{}, false, false, deckRect, opponentRectFor(i), 0.0f, i * .045f, 0.34f, 10.0f});
+                    }
+                    for (int i = 0; i < static_cast<int>(view.hand.size()); ++i) {
+                        flyingCards.push_back({Card{}, false, false, deckRect, handRectFor(i), 0.0f, .08f + i * .045f, 0.34f, 10.0f});
+                    }
+                    dealSpawned = true;
+                } else {
+                    if (lastHandSize >= 0 && static_cast<int>(view.hand.size()) > lastHandSize) {
+                        for (int i = lastHandSize; i < static_cast<int>(view.hand.size()); ++i) {
+                            flyingCards.push_back({Card{}, false, false, deckRect, handRectFor(i), 0.0f, (i - lastHandSize) * .05f, 0.34f, 12.0f});
+                        }
+                    }
+                    if (lastOpponentCards >= 0 && view.opponentCards > lastOpponentCards) {
+                        for (int i = lastOpponentCards; i < view.opponentCards; ++i) {
+                            flyingCards.push_back({Card{}, false, false, deckRect, opponentRectFor(std::min(i, 7)), 0.0f, (i - lastOpponentCards) * .05f, 0.34f, 12.0f});
+                        }
+                    }
+                }
+                if (cardLift.size() != view.hand.size()) cardLift.resize(view.hand.size(), 0.0f);
                 text(font, opponentName, table.x + 26, table.y + 18, 14, WHITE);
                 text(font, std::to_string(view.opponentCards) + " cards", table.x + 26, table.y + 40, 10, kMuted);
                 if (view.opponentUno) text(font, "UNO!", table.x + 126, table.y + 20, 11, kYellow);
                 const int shown = std::min(view.opponentCards, 8);
-                for (int i = 0; i < shown; ++i) drawCardBack({table.x + table.width * .5f - shown * 15 + i * 17.0f, table.y + 17, 30, 42}, true);
+                for (int i = 0; i < shown; ++i) drawCardBack(font, {table.x + table.width * .5f - shown * 15 + i * 17.0f, table.y + 17, 30, 42}, true);
 
                 const std::string turn = view.gameOver ? (view.winner == viewerPlayer ? "YOU WIN THE ROUND" : "ROUND COMPLETE")
                     : view.currentPlayer == viewerPlayer ? (view.pendingDraw ? "STACK IT OR TAKE THE CARDS" : "YOUR TURN — MAKE IT COUNT")
                     : (view.pendingDraw ? (cpuMode ? "CPU STACK OR DRAW +" : "STACK OR DRAW +") + std::to_string(view.pendingDraw) : cpuMode ? "CPU’S TURN" : "OPPONENT’S TURN");
-                centeredText(font, turn, sw * .5f, table.y + 88, 10, view.currentPlayer == viewerPlayer ? kLime : kMuted, 1.0f);
+                centeredText(font, turn, sw * .5f, table.y + 88, view.gameOver ? 10.0f + std::sin(static_cast<float>(GetTime()) * 5.0f) * .8f : 10.0f, view.currentPlayer == viewerPlayer ? kLime : kMuted, 1.0f);
                 DrawCircle(sw * .5f - 86, table.y + 170, 2, Fade(WHITE, .35f));
                 DrawCircle(sw * .5f + 86, table.y + 170, 2, Fade(WHITE, .35f));
-                drawCardBack({sw * .5f - 155, table.y + 132, 76, 110});
-                drawCard(font, {sw * .5f + 40, table.y + 125, 86, 123}, view.top, false, view.activeColor);
+                drawCardBack(font, deckRect);
+                drawCard(font, topRect, displayTop, false, displayTop == view.top ? view.activeColor : -1);
                 text(font, "DRAW", sw * .5f - 145, table.y + 248, 9, kMuted, .8f);
                 text(font, "ON THE TABLE", sw * .5f + 41, table.y + 260, 9, kMuted, .8f);
 
@@ -770,19 +904,47 @@ int main(int argc, char **argv) {
                 else info = view.currentPlayer == viewerPlayer ? "Match the color or number. No mercy." : cpuMode ? "CPU is making a move…" : "Opponent is making a move…";
                 centeredText(font, info, sw * .5f, table.y + 314, 11, Color{221, 232, 216, 255});
 
-                const float cardW = std::min(84.0f, (sw - 100.0f) / std::max<std::size_t>(1, std::min<std::size_t>(view.hand.size(), 7)));
-                const float cardH = cardW * 1.43f;
-                const float available = sw - 98.0f;
-                const float gap = view.hand.size() > 1 ? std::min(cardW - 21.0f, (available - cardW) / (view.hand.size() - 1)) : 0.0f;
-                const float total = cardW + gap * (view.hand.size() > 0 ? view.hand.size() - 1 : 0);
-                const float startX = (sw - total) * .5f;
-                const float handY = sh - cardH - 31;
                 for (std::size_t i = 0; i < view.hand.size(); ++i) {
-                    Rectangle r{startX + i * gap, handY, cardW, cardH};
+                    Rectangle r = handRectFor(static_cast<int>(i));
                     const bool isSelected = static_cast<int>(i) == selectedCard;
-                    if (view.currentPlayer != viewerPlayer) r.y += 8;
-                    else if (isSelected) r.y -= 13;
-                    drawCard(font, r, view.hand[i], isSelected && view.currentPlayer == viewerPlayer);
+                    const float targetLift = isSelected && view.currentPlayer == viewerPlayer ? 1.0f : 0.0f;
+                    float &lift = cardLift[i];
+                    lift += (targetLift - lift) * std::min(1.0f, dt * 16.0f);
+                    if (std::abs(targetLift - lift) < 0.001f) lift = targetLift;
+                    r.y += (view.currentPlayer == viewerPlayer ? 0.0f : 8.0f) - 13.0f * lift;
+                    drawCard(font, r, view.hand[i], isSelected && view.currentPlayer == viewerPlayer && lift > 0.35f);
+                }
+                for (std::size_t i = flyingCards.size(); i > 0; --i) {
+                    FlyingCard &flying = flyingCards[i - 1];
+                    flying.age += dt;
+                    if (flying.age < flying.delay) continue;
+                    const float progress = flying.duration > 0.0f ? clamp01((flying.age - flying.delay) / flying.duration) : 1.0f;
+                    Rectangle rect = lerpRect(flying.from, flying.to, easeOutCubic(progress));
+                    rect.y -= std::sin(progress * 3.14159f) * flying.arc;
+                    const float spin = (flying.from.x < flying.to.x ? -1.0f : 1.0f) * (1.0f - progress) * 7.0f;
+                    DrawRectanglePro({rect.x + 3, rect.y + 5, rect.width, rect.height}, {0, 0}, spin, Fade(kBlack, .22f * (1.0f - progress * .3f)));
+                    if (flying.faceUp) {
+                        drawCard(font, rect, flying.card, false, flying.card == view.top ? view.activeColor : -1);
+                    } else {
+                        drawCardBack(font, rect, rect.width < 50.0f);
+                    }
+                    if (progress >= 1.0f) {
+                        if (flying.landsOnTop) displayTop = flying.card;
+                        flyingCards[i - 1] = flyingCards.back();
+                        flyingCards.pop_back();
+                    }
+                }
+                lastHandSize = static_cast<int>(view.hand.size());
+                lastOpponentCards = view.opponentCards;
+                if (view.gameOver && view.winner == viewerPlayer) {
+                    const float timeNow = static_cast<float>(GetTime());
+                    const std::array<Color, 5> confettiColors{kRed, kYellow, kGreen, kBlue, kLime};
+                    for (int i = 0; i < 90; ++i) {
+                        const float speed = 55.0f + static_cast<float>((i * 37) % 70);
+                        const float x = std::fmod(i * 173.0f + std::sin(timeNow * 2.0f + i) * 18.0f, static_cast<float>(sw) + 40.0f) - 20.0f;
+                        const float y = std::fmod(i * 97.0f + timeNow * speed, static_cast<float>(sh) + 40.0f) - 20.0f;
+                        DrawRectanglePro({x, y, 7, 4}, {3, 2}, std::fmod(timeNow * 140.0f + i * 47.0f, 360.0f), Fade(confettiColors[static_cast<std::size_t>(i) % confettiColors.size()], .9f));
+                    }
                 }
                 Rectangle unoRect{sw - 360.0f, handY - 55, 142, 40};
                 Rectangle actionRect{sw - 204.0f, handY - 55, 158, 40};
@@ -809,12 +971,14 @@ int main(int argc, char **argv) {
         }
 
         if (toastTime > 0) {
+            const float fadeIn = smooth01(toastAge / 0.18f);
+            const float alpha = std::min(fadeIn, smooth01(toastTime / 0.25f));
             const Vector2 size = MeasureTextEx(font, toast.c_str(), 13, .5f);
-            Rectangle box{sw * .5f - size.x * .5f - 18.0f, static_cast<float>(sh - 74), size.x + 36.0f, 40.0f};
-            DrawRectangleRounded(box, .25f, 8, Color{231, 240, 218, 245});
-            text(font, toast, box.x + 18, box.y + 12, 13, Color{26, 34, 24, 255});
+            Rectangle box{sw * .5f - size.x * .5f - 18.0f, static_cast<float>(sh - 74) + (1.0f - fadeIn) * 10.0f, size.x + 36.0f, 40.0f};
+            DrawRectangleRounded(box, .25f, 8, Color{231, 240, 218, static_cast<unsigned char>(245.0f * alpha)});
+            text(font, toast, box.x + 18, box.y + 12, 13, Color{26, 34, 24, static_cast<unsigned char>(255.0f * alpha)});
         }
-        if (wildPicker) drawColorPicker(font, wildSelected, sw, sh);
+        if (wildPicker) drawColorPicker(font, wildSelected, sw, sh, wildPickerAge / 0.18f);
         if (screen != Screen::Game) {
             text(font, "GOOD GAMES, GOOD COMPANY.", 58, sh - 22, 8, Color{105, 117, 101, 255}, .8f);
             text(font, "UNO CLUB  ·  2026", sw - 172, sh - 22, 8, Color{105, 117, 101, 255}, .8f);
