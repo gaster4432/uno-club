@@ -228,8 +228,8 @@ void drawCard(Font font, Rectangle rect, const Card &card, bool selected, int ac
     const std::string symbol = kLabels[value];
     const float symbolSize = value >= 10 ? std::max(12.0f, rect.width * 0.22f) : rect.width * 0.46f;
     centeredText(font, symbol, rect.x + rect.width * 0.5f, rect.y + rect.height * 0.43f, symbolSize, WHITE, 0.0f);
-    text(font, symbol, rect.x + 7, rect.y + 5, std::max(8.0f, rect.width * 0.15f), WHITE, 0.0f);
-    text(font, symbol, rect.x + rect.width - std::max(24.0f, rect.width * 0.33f), rect.y + rect.height - 23, std::max(8.0f, rect.width * 0.15f), WHITE, 0.0f);
+    text(font, symbol, rect.x + 7, rect.y + 5, std::max(10.0f, rect.width * 0.15f), WHITE, 0.0f);
+    text(font, symbol, rect.x + rect.width - std::max(24.0f, rect.width * 0.33f), rect.y + rect.height - 23, std::max(10.0f, rect.width * 0.15f), WHITE, 0.0f);
     if (selected) DrawRectangleRoundedLinesEx({rect.x - 1, rect.y - 1, rect.width + 2, rect.height + 2}, radius, 10, 2.0f, kLime);
 }
 
@@ -260,7 +260,7 @@ void drawBrand(Font font, Texture2D mic, Texture2D micOff, bool muted, int width
     text(font, "UNO", 88, 34, 19, WHITE, 1.5f);
     text(font, "CLUB", 137, 36, 12, kMuted, 1.2f);
     DrawCircle(width - 147, 46, 4, Color{164, 222, 113, 255});
-    text(font, onlineLabel, width - 134, 39, 10, kMuted, 1.0f);
+    text(font, onlineLabel, width - 134, 39, 11, kMuted, 1.0f);
     const Rectangle micRect{static_cast<float>(width - 51), 29, 34, 34};
     DrawCircleLines(static_cast<int>(micRect.x + 17), static_cast<int>(micRect.y + 17), 17, Fade(WHITE, 0.20f));
     const Texture2D icon = muted && micOff.id ? micOff : mic;
@@ -288,16 +288,16 @@ void drawColorPicker(Font font, int selected, int width, int height, float openA
     Rectangle panel{width * .5f - 220, height * .5f - 142 + (1.0f - amount) * 16.0f, 440, 284};
     DrawRectangleRounded(panel, .08f, 12, kPanel);
     DrawRectangleRoundedLinesEx(panel, .08f, 12, 1.2f, Fade(WHITE, .18f));
-    text(font, "WILD CARD", panel.x + 34, panel.y + 28, 11, kLime, 1.4f);
+    text(font, "WILD CARD", panel.x + 34, panel.y + 28, 12, kLime, 1.4f);
     text(font, "Pick the next color", panel.x + 34, panel.y + 58, 25, WHITE, -.2f);
     const std::array<const char *, 4> names{"RED", "YELLOW", "GREEN", "BLUE"};
     for (int i = 0; i < 4; ++i) {
         Rectangle r{panel.x + 37 + i * 91.0f, panel.y + 123, 67, 67};
         DrawCircle(static_cast<int>(r.x + 34), static_cast<int>(r.y + 34), 33, selected == i ? WHITE : Fade(WHITE, .14f));
         DrawCircle(static_cast<int>(r.x + 34), static_cast<int>(r.y + 34), 28, kColors[i]);
-        centeredText(font, names[i], r.x + 34, r.y + 76, 9, selected == i ? WHITE : kMuted, 0.7f);
+        centeredText(font, names[i], r.x + 34, r.y + 76, 10.5f, selected == i ? WHITE : kMuted, 0.7f);
     }
-    centeredText(font, "← → choose     A / ENTER confirm     B cancel", width * .5f, panel.y + 242, 10, kMuted, .3f);
+    centeredText(font, "← → choose     A / ENTER confirm     B cancel", width * .5f, panel.y + 242, 11, kMuted, .3f);
 }
 
 std::string applyRemoteAction(uno::Game &game, const json &action) {
@@ -346,11 +346,20 @@ int main(int argc, char **argv) {
         Font loaded = LoadFontEx(fontFile.c_str(), 128, nullptr, 0);
         if (loaded.texture.id) { font = loaded; ownsFont = true; }
     }
-    if (font.texture.id) SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
+    if (font.texture.id) {
+        GenTextureMipmaps(&font.texture);
+        SetTextureFilter(font.texture, TEXTURE_FILTER_TRILINEAR);
+    }
     Texture2D micIcon = loadSvgTexture(assetPath("mic.svg"), 64);
-    if (micIcon.id) SetTextureFilter(micIcon, TEXTURE_FILTER_BILINEAR);
+    if (micIcon.id) {
+        GenTextureMipmaps(&micIcon);
+        SetTextureFilter(micIcon, TEXTURE_FILTER_TRILINEAR);
+    }
     Texture2D micOffIcon = loadSvgTexture(assetPath("mic-off.svg"), 64);
-    if (micOffIcon.id) SetTextureFilter(micOffIcon, TEXTURE_FILTER_BILINEAR);
+    if (micOffIcon.id) {
+        GenTextureMipmaps(&micOffIcon);
+        SetTextureFilter(micOffIcon, TEXTURE_FILTER_TRILINEAR);
+    }
 
     uno::Game game;
     VoiceChat voice;
@@ -754,7 +763,7 @@ int main(int argc, char **argv) {
             text(font, "round?", 70, top + 130, std::min(93.0f, sw * .085f), kLime, -4.0f);
             text(font, "A quick game, a little friendly chaos, and", 76, top + 246, 16, kMuted);
             text(font, "your people right there at the table.", 76, top + 271, 16, kMuted);
-            text(font, "YOUR TABLE NAME", 78, top + 330, 10, kMuted, 1.1f);
+            text(font, "YOUR TABLE NAME", 78, top + 330, 11, kMuted, 1.1f);
             Rectangle nameRect{74, top + 352, std::min(360.0f, sw * .31f), 48};
             DrawRectangleRounded(nameRect, .13f, 8, Color{255, 255, 255, 12});
             DrawRectangleRoundedLinesEx(nameRect, .13f, 8, 1, Fade(WHITE, .15f));
@@ -764,7 +773,7 @@ int main(int argc, char **argv) {
             if (button(font, startRect, "Find a table ↗", true) || IsKeyPressed(KEY_SPACE)) startSearch();
             if (button(font, cpuRect, "Play vs CPU", false)) startCpuGame();
             text(font, status, nameRect.x, startRect.y + 65, 12, kMuted);
-            text(font, "A  ONLINE     X  VS CPU     B  BACK      ·      CONTROLLER READY", 76, sh - 56.0f, 10, kMuted, .8f);
+            text(font, "A  ONLINE     X  VS CPU     B  BACK      ·      CONTROLLER READY", 76, sh - 56.0f, 11, kMuted, .8f);
 
             const float artX = sw * .57f, artY = top - 8, artW = sw * .36f, artH = std::min(470.0f, sh * .66f);
             Rectangle art{artX, artY, artW, artH};
@@ -788,8 +797,8 @@ int main(int argc, char **argv) {
             DrawRectangleRounded(tag, .45f, 12, Fade(kPanel, .88f));
             DrawCircle(tag.x + 15, tag.y + 16, 4, kYellow);
             text(font, "VOICE ON", tag.x + 27, tag.y + 9, 9, WHITE, .7f);
-            text(font, "01 — 02", art.x + 16, art.y + art.height - 28, 9, kMuted, .8f);
-            text(font, "MAKE IT A GOOD ONE", art.x + art.width - 156, art.y + art.height - 28, 9, kMuted, .7f);
+            text(font, "01 — 02", art.x + 16, art.y + art.height - 28, 10.5f, kMuted, .8f);
+            text(font, "MAKE IT A GOOD ONE", art.x + art.width - 156, art.y + art.height - 28, 10.5f, kMuted, .7f);
         } else if (screen == Screen::Queue) {
             centeredText(font, "Take a seat.", sw * .5f, sh * .31f, 57, WHITE, -1.5f);
             centeredText(font, "We’re finding your second player.", sw * .5f, sh * .31f + 75, 17, kMuted);
@@ -802,7 +811,7 @@ int main(int argc, char **argv) {
             Rectangle cancel{sw * .5f - 100, sh * .73f, 200, 46};
             if (button(font, cancel, "Cancel search", false) || cancelPressed) cancelSearch();
         } else if (screen == Screen::Game) {
-            text(font, "THE TABLE IS YOURS", 56, 106, 10, kMuted, 1.3f);
+            text(font, "THE TABLE IS YOURS", 56, 106, 11, kMuted, 1.3f);
             text(font, "Make your move", 56, 127, 34, WHITE, -1.0f);
             text(font, ".", 285, 127, 34, kLime, -1.0f);
             Rectangle leave{sw - 147.0f, 28, 101, 34};
@@ -876,7 +885,7 @@ int main(int argc, char **argv) {
                 }
                 if (cardLift.size() != view.hand.size()) cardLift.resize(view.hand.size(), 0.0f);
                 text(font, opponentName, table.x + 26, table.y + 18, 14, WHITE);
-                text(font, std::to_string(view.opponentCards) + " cards", table.x + 26, table.y + 40, 10, kMuted);
+                text(font, std::to_string(view.opponentCards) + " cards", table.x + 26, table.y + 40, 11, kMuted);
                 if (view.opponentUno) text(font, "UNO!", table.x + 126, table.y + 20, 11, kYellow);
                 const int shown = std::min(view.opponentCards, 8);
                 for (int i = 0; i < shown; ++i) drawCardBack(font, {table.x + table.width * .5f - shown * 15 + i * 17.0f, table.y + 17, 30, 42}, true);
@@ -889,10 +898,10 @@ int main(int argc, char **argv) {
                 DrawCircle(sw * .5f + 86, table.y + 170, 2, Fade(WHITE, .35f));
                 drawCardBack(font, deckRect);
                 drawCard(font, topRect, displayTop, false, displayTop == view.top ? view.activeColor : -1);
-                text(font, "DRAW", sw * .5f - 145, table.y + 248, 9, kMuted, .8f);
-                text(font, "ON THE TABLE", sw * .5f + 41, table.y + 260, 9, kMuted, .8f);
+                text(font, "DRAW", sw * .5f - 145, table.y + 248, 10.5f, kMuted, .8f);
+                text(font, "ON THE TABLE", sw * .5f + 41, table.y + 260, 10.5f, kMuted, .8f);
 
-                text(font, "COLOR IN PLAY", sw * .5f - 77, table.y + 285, 9, kMuted, .8f);
+                text(font, "COLOR IN PLAY", sw * .5f - 77, table.y + 285, 10.5f, kMuted, .8f);
                 for (int i = 0; i < 4; ++i) {
                     DrawCircle(sw * .5f + 31 + i * 20, table.y + 291, 5, i == view.activeColor ? kColors[i] : Fade(kColors[i], .3f));
                     if (i == view.activeColor) DrawCircleLines(sw * .5f + 31 + i * 20, table.y + 291, 8, Fade(kColors[i], .65f));
@@ -902,7 +911,7 @@ int main(int argc, char **argv) {
                 else if (view.pendingDraw) info = "Take " + std::to_string(view.pendingDraw) + " cards or play a matching draw card.";
                 else if (view.drewThisTurn) info = "Card drawn. Play it if you can, or pass your turn.";
                 else info = view.currentPlayer == viewerPlayer ? "Match the color or number. No mercy." : cpuMode ? "CPU is making a move…" : "Opponent is making a move…";
-                centeredText(font, info, sw * .5f, table.y + 314, 11, Color{221, 232, 216, 255});
+                centeredText(font, info, sw * .5f, table.y + 314, 12, Color{221, 232, 216, 255});
 
                 for (std::size_t i = 0; i < view.hand.size(); ++i) {
                     Rectangle r = handRectFor(static_cast<int>(i));
@@ -956,17 +965,17 @@ int main(int argc, char **argv) {
                     submitAction({{"kind", "draw"}, {"player", viewerPlayer}});
                 if (view.drewThisTurn && view.currentPlayer == viewerPlayer && button(font, actionRect, "Pass turn  B", true, true))
                     submitAction({{"kind", "pass"}, {"player", viewerPlayer}});
-                text(font, cpuMode ? "← → CHOOSE CARD     A PLAY     B DRAW / PASS     N MUSIC" : "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC     N MUSIC", 57, sh - 12, 9, kMuted, .6f);
+                text(font, cpuMode ? "← → CHOOSE CARD     A PLAY     B DRAW / PASS     N MUSIC" : "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC     N MUSIC", 57, sh - 12, 10.5f, kMuted, .6f);
                 if (view.gameOver) {
                     Rectangle again{sw * .5f - 95, table.y + table.height * .47f, 190, 46};
                     if (button(font, again, "Back to lobby", true) || confirmPressed) leaveMatch();
                 }
             }
             const std::string conn = cpuMode ? "LOCAL TABLE · VS CPU" : match.peerConnected() ? "PEER-TO-PEER · ENCRYPTED" : match.status();
-            text(font, conn, 57, sh - 35, 9, kMuted, .6f);
+            text(font, conn, 57, sh - 35, 10.5f, kMuted, .6f);
             if (match.remoteVoice()) {
                 DrawCircle(sw - 67, 46, 4, Color{164, 222, 113, 255});
-                text(font, "VOICE", sw - 56, 39, 9, kMuted, .8f);
+                text(font, "VOICE", sw - 56, 39, 10.5f, kMuted, .8f);
             }
         }
 
