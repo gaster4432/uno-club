@@ -1,3 +1,4 @@
+#include "cpu_player.h"
 #include "uno.h"
 
 #include <cassert>
@@ -102,10 +103,36 @@ static void testReplayedActionsStayInLockstep() {
     assert(left.snapshot(0).gameOver);
 }
 
+static void testCpuCompletesGame() {
+    for (const uint32_t seed : {1u, 42u, 777u, 2026u}) {
+        Game game;
+        game.start(seed);
+        for (int step = 0; step < 5000 && !game.snapshot(0).gameOver; ++step) {
+            const int actor = game.snapshot(0).currentPlayer;
+            const uno::CpuAction action = uno::chooseCpuAction(game, actor);
+            const auto before = game.snapshot(actor);
+            if (action.kind == "uno") {
+                assert(before.hand.size() == 1);
+                assert(!before.unoCalled);
+            } else if (action.kind == "play") {
+                assert(action.index >= 0 && action.index < static_cast<int>(before.hand.size()));
+                if (before.drewThisTurn) {
+                    assert(action.index == static_cast<int>(before.hand.size()) - 1);
+                }
+            }
+            assert(uno::applyCpuAction(game, action));
+        }
+        assert(game.snapshot(0).gameOver);
+        const int winner = game.snapshot(0).winner;
+        assert(winner == 0 || winner == 1);
+    }
+}
+
 int main() {
     testDeterministicDeal();
     testTurnsAndDraw();
     testUnoCallOnlyOnOneCard();
     testReplayedActionsStayInLockstep();
+    testCpuCompletesGame();
     std::cout << "UNO C++ rules tests passed\n";
 }

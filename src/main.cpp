@@ -1,3 +1,4 @@
+#include "cpu_player.h"
 #include "uno.h"
 
 #include "raylib.h"
@@ -339,6 +340,8 @@ int main(int argc, char **argv) {
     float toastTime = 0.0f;
     std::string toast;
     bool micMuted = false;
+    bool cpuMode = false;
+    float cpuTimer = 0.0f;
     bool musicEnabled = settings.musicEnabled;
     bool previousGameOver = false;
     bool previousPeerConnected = false;
@@ -363,11 +366,13 @@ int main(int argc, char **argv) {
         else if (kind == "draw") audio.cardSlid();
         else if (kind == "pass") audio.play("card-slide", 0.55f);
         else if (kind == "uno") audio.play("uno");
-        match.sendGame({{"type", "action"}, {"action", action}});
+        if (!cpuMode) match.sendGame({{"type", "action"}, {"action", action}});
         return true;
     };
     auto startSearch = [&]() {
         match.leave();
+        cpuMode = false;
+        cpuTimer = 0.0f;
         micMuted = false;
         voice.start();
         audio.play("click");
@@ -378,6 +383,8 @@ int main(int argc, char **argv) {
     auto cancelSearch = [&]() {
         match.leave();
         audio.play("back", 0.75f);
+        cpuMode = false;
+        cpuTimer = 0.0f;
         gameStarted = false;
         previousGameOver = false;
         previousCurrentPlayer = -1;
@@ -389,6 +396,9 @@ int main(int argc, char **argv) {
     auto leaveMatch = [&]() {
         match.leave();
         audio.play("back", 0.75f);
+        cpuMode = false;
+        cpuTimer = 0.0f;
+        opponentName = "Opponent";
         gameStarted = false;
         wildPicker = false;
         previousGameOver = false;
@@ -410,12 +420,35 @@ int main(int argc, char **argv) {
         audio.play(musicEnabled ? "confirm" : "back", 0.65f);
         showToast(musicEnabled ? "Music on" : "Music off");
     };
+    auto startCpuGame = [&]() {
+        match.leave();
+        cpuMode = true;
+        cpuTimer = 0.7f;
+        opponentName = "CPU";
+        wildPicker = false;
+        selectedCard = 0;
+        previousGameOver = false;
+        previousCurrentPlayer = -1;
+        previousPendingDraw = 0;
+        previousOpponentUno = false;
+        std::random_device random;
+        const uint32_t seed = (static_cast<uint32_t>(random()) << 16) ^ static_cast<uint32_t>(random());
+        game.start(seed);
+        gameStarted = true;
+        screen = Screen::Game;
+        status = "Local table · you vs the CPU";
+        audio.play("click");
+        audio.play("shuffle");
+        audio.play("card-fan", 0.55f);
+        showToast("Playing against the CPU");
+    };
 
     while (!WindowShouldClose()) {
         const float dt = GetFrameTime();
         match.update();
         match.tickVoice();
         if (toastTime > 0) toastTime -= dt;
+        const int viewerPlayer = cpuMode ? 0 : match.player();
 
         if (match.matched() && screen != Screen::Game) {
             screen = Screen::Game;
@@ -458,12 +491,12 @@ int main(int argc, char **argv) {
         }
         if (match.peerConnected() && !previousPeerConnected) audio.play("confirm", 0.75f);
         previousPeerConnected = match.peerConnected();
-        if (gameStarted && match.player() >= 0) {
-            const auto snap = game.snapshot(match.player());
+        if (gameStarted && viewerPlayer >= 0) {
+            const auto snap = game.snapshot(viewerPlayer);
             if (!previousGameOver && snap.gameOver) {
-                audio.play(snap.winner == match.player() ? "win" : "lose");
+                audio.play(snap.winner == viewerPlayer ? "win" : "lose");
             }
-            if (previousCurrentPlayer >= 0 && previousCurrentPlayer != match.player() && snap.currentPlayer == match.player() && !snap.gameOver) {
+            if (previousCurrentPlayer >= 0 && previousCurrentPlayer != viewerPlayer && snap.currentPlayer == viewerPlayer && !snap.gameOver) {
                 audio.play("select", 0.45f);
             }
             if (snap.pendingDraw > previousPendingDraw) audio.play("chip", 0.75f);
@@ -472,8 +505,29 @@ int main(int argc, char **argv) {
             previousPendingDraw = snap.pendingDraw;
             previousOpponentUno = snap.opponentUno;
         }
+        if (cpuMode && gameStarted && screen == Screen::Game) {
+            const auto cpuState = game.snapshot(1);
+            if (!cpuState.gameOver && cpuState.currentPlayer == 1) {
+                cpuTimer -= dt;
+                if (cpuTimer <= 0.0f) {
+                    const uno::CpuAction action = uno::chooseCpuAction(game, 1);
+                    if (uno::applyCpuAction(game, action)) {
+                        if (action.kind == "play") audio.cardPlaced(0.55f);
+                        else if (action.kind == "draw") audio.cardSlid(0.55f);
+                        else if (action.kind == "pass") audio.play("card-slide", 0.35f);
+                        else if (action.kind == "uno") audio.play("uno", 0.8f);
+                        const auto after = game.snapshot(1);
+                        if (action.kind == "play" && after.hand.size() == 1) audio.play("uno", 0.75f);
+                        cpuTimer = action.kind == "uno" ? 0.35f : after.drewThisTurn ? 0.55f : 0.75f;
+                    } else {
+                        std::cerr << "CPU action could not be applied: " << action.kind << '\n';
+                        cpuTimer = 1.0f;
+                    }
+                }
+            }
+        }
         if (match.matched() && match.peerConnected() && !gameStarted) status = "Peer connected · waiting for the game table";
-        if (screen == Screen::Game && !match.matched()) {
+        if (screen == Screen::Game && !cpuMode && !match.matched()) {
             const bool hadGame = gameStarted;
             screen = Screen::Lobby;
             gameStarted = false;
@@ -507,11 +561,12 @@ int main(int argc, char **argv) {
                 if (character >= 32 && character <= 126 && playerName.size() < 18) playerName.push_back(static_cast<char>(character));
                 character = GetCharPressed();
             }
-            if (confirmPressed || IsKeyPressed(KEY_SPACE)) startSearch();
+            if (((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_C)) || xPressed) startCpuGame();
+            else if (confirmPressed || IsKeyPressed(KEY_SPACE)) startSearch();
         } else if (screen == Screen::Queue) {
             if (cancelPressed) cancelSearch();
         } else if (screen == Screen::Game && gameStarted) {
-            const auto view = game.snapshot(match.player());
+            const auto view = game.snapshot(viewerPlayer);
             auto moveSelected = [&](int delta) {
                 if (view.hand.empty() || delta == 0) return;
                 const int size = static_cast<int>(view.hand.size());
@@ -531,26 +586,26 @@ int main(int argc, char **argv) {
                     wildPicker = false;
                     audio.play("back", 0.65f);
                 }
-                if (confirmPressed && submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}})) {
+                if (confirmPressed && submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", wildSelected}})) {
                     audio.play("confirm", 0.45f);
                     wildPicker = false;
                 }
             } else if (!view.gameOver) {
                 if (leftPressed) moveSelected(-1);
                 if (rightPressed) moveSelected(1);
-                if ((aPressed || IsKeyPressed(KEY_ENTER)) && view.currentPlayer == match.player() && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
+                if ((aPressed || IsKeyPressed(KEY_ENTER)) && view.currentPlayer == viewerPlayer && selectedCard >= 0 && selectedCard < static_cast<int>(view.hand.size())) {
                     const Card &card = view.hand[selectedCard];
                     if (card.mColor == UNO::Game::CardColor::BLACK) {
                         wildPicker = true;
                         audio.play("wild-open");
-                    } else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
+                    } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", static_cast<int>(card.mColor)}});
                 }
-                if ((bPressed || IsKeyPressed(KEY_SPACE)) && view.currentPlayer == match.player()) {
-                    if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", match.player()}});
-                    else submitAction({{"kind", "draw"}, {"player", match.player()}});
+                if ((bPressed || IsKeyPressed(KEY_SPACE)) && view.currentPlayer == viewerPlayer) {
+                    if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", viewerPlayer}});
+                    else submitAction({{"kind", "draw"}, {"player", viewerPlayer}});
                 }
-                if ((xPressed || IsKeyPressed(KEY_U)) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", match.player()}});
-                if (yPressed || IsKeyPressed(KEY_M)) toggleMic();
+                if ((xPressed || IsKeyPressed(KEY_U)) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", viewerPlayer}});
+                if (!cpuMode && (yPressed || IsKeyPressed(KEY_M))) toggleMic();
             }
             if (escapePressed) leaveMatch();
             if (gamepad) {
@@ -568,14 +623,14 @@ int main(int argc, char **argv) {
                     Rectangle choice{sw * .5f - 183 + color * 91.0f, sh * .5f - 19, 67, 67};
                     if (CheckCollisionPointRec(mouse, choice)) {
                         wildSelected = color;
-                        if (submitAction({{"kind", "play"}, {"player", match.player()}, {"index", selectedCard}, {"color", wildSelected}})) {
+                        if (submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", selectedCard}, {"color", wildSelected}})) {
                             audio.play("confirm", 0.45f);
                             wildPicker = false;
                         }
                         break;
                     }
                 }
-            } else if (view.currentPlayer == match.player() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            } else if (view.currentPlayer == viewerPlayer && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 const float left = 44.0f;
                 const float available = sw - left * 2;
                 const float cardW = std::min(86.0f, view.hand.size() > 0 ? available / std::min<std::size_t>(view.hand.size(), 6) : 86.0f);
@@ -593,27 +648,27 @@ int main(int argc, char **argv) {
                         if (card.mColor == UNO::Game::CardColor::BLACK) {
                             wildPicker = true;
                             audio.play("wild-open");
-                        } else submitAction({{"kind", "play"}, {"player", match.player()}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
+                        } else submitAction({{"kind", "play"}, {"player", viewerPlayer}, {"index", i}, {"color", static_cast<int>(card.mColor)}});
                         break;
                     }
                 }
                 Rectangle drawRect{sw - 190.0f, sh - cardH - 90.0f, 146, 44};
-                if (CheckCollisionPointRec(mouse, drawRect) && view.currentPlayer == match.player()) {
-                    if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", match.player()}});
-                    else submitAction({{"kind", "draw"}, {"player", match.player()}});
+                if (CheckCollisionPointRec(mouse, drawRect) && view.currentPlayer == viewerPlayer) {
+                    if (view.drewThisTurn) submitAction({{"kind", "pass"}, {"player", viewerPlayer}});
+                    else submitAction({{"kind", "draw"}, {"player", viewerPlayer}});
                 }
                 Rectangle unoRect{sw - 354.0f, sh - cardH - 90.0f, 146, 44};
-                if (CheckCollisionPointRec(mouse, unoRect) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", match.player()}});
+                if (CheckCollisionPointRec(mouse, unoRect) && view.hand.size() == 1) submitAction({{"kind", "uno"}, {"player", viewerPlayer}});
                 Rectangle leaveRect{sw - 142.0f, 24.0f, 112.0f, 34.0f};
                 if (CheckCollisionPointRec(mouse, leaveRect)) leaveMatch();
                 Rectangle micRect{sw - 51.0f, 29.0f, 34.0f, 34.0f};
-                if (CheckCollisionPointRec(mouse, micRect)) toggleMic();
+                if (!cpuMode && CheckCollisionPointRec(mouse, micRect)) toggleMic();
             }
         }
 
         BeginDrawing();
         drawBackground();
-        const char *onlineLabel = screen == Screen::Lobby ? "TABLE OPEN" : screen == Screen::Queue ? "SEARCHING" : "IN A MATCH";
+        const char *onlineLabel = screen == Screen::Lobby ? "TABLE OPEN" : screen == Screen::Queue ? "SEARCHING" : cpuMode ? "VS CPU" : "IN A MATCH";
         drawBrand(font, micIcon, micOffIcon, micMuted || !match.voiceAvailable(), sw, onlineLabel, match.remoteLevel(), micMuted ? 0.0f : match.inputLevel());
 
         if (screen == Screen::Lobby) {
@@ -628,10 +683,12 @@ int main(int argc, char **argv) {
             DrawRectangleRounded(nameRect, .13f, 8, Color{255, 255, 255, 12});
             DrawRectangleRoundedLinesEx(nameRect, .13f, 8, 1, Fade(WHITE, .15f));
             text(font, playerName + (static_cast<int>(GetTime() * 2) % 2 ? "▏" : ""), nameRect.x + 15, nameRect.y + 13, 17, WHITE);
-            Rectangle startRect{nameRect.x, nameRect.y + 62, nameRect.width, 54};
-            if (button(font, startRect, "Find a table     ↗", true) || IsKeyPressed(KEY_SPACE)) startSearch();
+            Rectangle startRect{nameRect.x, nameRect.y + 62, nameRect.width * .48f, 54};
+            Rectangle cpuRect{nameRect.x + nameRect.width * .52f, nameRect.y + 62, nameRect.width * .48f, 54};
+            if (button(font, startRect, "Find a table ↗", true) || IsKeyPressed(KEY_SPACE)) startSearch();
+            if (button(font, cpuRect, "Play vs CPU", false)) startCpuGame();
             text(font, status, nameRect.x, startRect.y + 65, 12, kMuted);
-            text(font, "A  SELECT     B  BACK      ·      CONTROLLER READY", 76, sh - 56.0f, 10, kMuted, .8f);
+            text(font, "A  ONLINE     X  VS CPU     B  BACK      ·      CONTROLLER READY", 76, sh - 56.0f, 10, kMuted, .8f);
 
             const float artX = sw * .57f, artY = top - 8, artW = sw * .36f, artH = std::min(470.0f, sh * .66f);
             Rectangle art{artX, artY, artW, artH};
@@ -683,17 +740,17 @@ int main(int argc, char **argv) {
             if (!gameStarted) {
                 centeredText(font, "Peer connection ready · waiting for the host to shuffle", sw * .5f, sh * .5f, 14, kMuted);
             } else {
-                const auto view = game.snapshot(match.player());
+                const auto view = game.snapshot(viewerPlayer);
                 text(font, opponentName, table.x + 26, table.y + 18, 14, WHITE);
                 text(font, std::to_string(view.opponentCards) + " cards", table.x + 26, table.y + 40, 10, kMuted);
                 if (view.opponentUno) text(font, "UNO!", table.x + 126, table.y + 20, 11, kYellow);
                 const int shown = std::min(view.opponentCards, 8);
                 for (int i = 0; i < shown; ++i) drawCardBack({table.x + table.width * .5f - shown * 15 + i * 17.0f, table.y + 17, 30, 42}, true);
 
-                const std::string turn = view.gameOver ? (view.winner == match.player() ? "YOU WIN THE ROUND" : "ROUND COMPLETE")
-                    : view.currentPlayer == match.player() ? (view.pendingDraw ? "STACK IT OR TAKE THE CARDS" : "YOUR TURN — MAKE IT COUNT")
-                    : (view.pendingDraw ? "STACK OR DRAW +" + std::to_string(view.pendingDraw) : "OPPONENT’S TURN");
-                centeredText(font, turn, sw * .5f, table.y + 88, 10, view.currentPlayer == match.player() ? kLime : kMuted, 1.0f);
+                const std::string turn = view.gameOver ? (view.winner == viewerPlayer ? "YOU WIN THE ROUND" : "ROUND COMPLETE")
+                    : view.currentPlayer == viewerPlayer ? (view.pendingDraw ? "STACK IT OR TAKE THE CARDS" : "YOUR TURN — MAKE IT COUNT")
+                    : (view.pendingDraw ? (cpuMode ? "CPU STACK OR DRAW +" : "STACK OR DRAW +") + std::to_string(view.pendingDraw) : cpuMode ? "CPU’S TURN" : "OPPONENT’S TURN");
+                centeredText(font, turn, sw * .5f, table.y + 88, 10, view.currentPlayer == viewerPlayer ? kLime : kMuted, 1.0f);
                 DrawCircle(sw * .5f - 86, table.y + 170, 2, Fade(WHITE, .35f));
                 DrawCircle(sw * .5f + 86, table.y + 170, 2, Fade(WHITE, .35f));
                 drawCardBack({sw * .5f - 155, table.y + 132, 76, 110});
@@ -707,10 +764,10 @@ int main(int argc, char **argv) {
                     if (i == view.activeColor) DrawCircleLines(sw * .5f + 31 + i * 20, table.y + 291, 8, Fade(kColors[i], .65f));
                 }
                 std::string info;
-                if (view.gameOver) info = view.winner == match.player() ? "That was a good one. Shuffle up again?" : "Nice round. You’ll get them next time.";
+                if (view.gameOver) info = view.winner == viewerPlayer ? "That was a good one. Shuffle up again?" : "Nice round. You’ll get them next time.";
                 else if (view.pendingDraw) info = "Take " + std::to_string(view.pendingDraw) + " cards or play a matching draw card.";
                 else if (view.drewThisTurn) info = "Card drawn. Play it if you can, or pass your turn.";
-                else info = view.currentPlayer == match.player() ? "Match the color or number. No mercy." : "Opponent is making a move…";
+                else info = view.currentPlayer == viewerPlayer ? "Match the color or number. No mercy." : cpuMode ? "CPU is making a move…" : "Opponent is making a move…";
                 centeredText(font, info, sw * .5f, table.y + 314, 11, Color{221, 232, 216, 255});
 
                 const float cardW = std::min(84.0f, (sw - 100.0f) / std::max<std::size_t>(1, std::min<std::size_t>(view.hand.size(), 7)));
@@ -723,27 +780,27 @@ int main(int argc, char **argv) {
                 for (std::size_t i = 0; i < view.hand.size(); ++i) {
                     Rectangle r{startX + i * gap, handY, cardW, cardH};
                     const bool isSelected = static_cast<int>(i) == selectedCard;
-                    if (view.currentPlayer != match.player()) r.y += 8;
+                    if (view.currentPlayer != viewerPlayer) r.y += 8;
                     else if (isSelected) r.y -= 13;
-                    drawCard(font, r, view.hand[i], isSelected && view.currentPlayer == match.player());
+                    drawCard(font, r, view.hand[i], isSelected && view.currentPlayer == viewerPlayer);
                 }
                 Rectangle unoRect{sw - 360.0f, handY - 55, 142, 40};
                 Rectangle actionRect{sw - 204.0f, handY - 55, 158, 40};
                 const bool canUno = view.hand.size() == 1 && !view.unoCalled && !view.gameOver;
                 if (button(font, unoRect, view.unoCalled ? "UNO CALLED" : "Call UNO!  X", false, canUno))
-                    submitAction({{"kind", "uno"}, {"player", match.player()}});
+                    submitAction({{"kind", "uno"}, {"player", viewerPlayer}});
                 const std::string drawLabel = view.pendingDraw ? "Take +" + std::to_string(view.pendingDraw) : view.drewThisTurn ? "Pass turn  B" : "Draw card  B";
-                if (button(font, actionRect, drawLabel.c_str(), true, view.currentPlayer == match.player() && !view.gameOver && !view.drewThisTurn))
-                    submitAction({{"kind", "draw"}, {"player", match.player()}});
-                if (view.drewThisTurn && view.currentPlayer == match.player() && button(font, actionRect, "Pass turn  B", true, true))
-                    submitAction({{"kind", "pass"}, {"player", match.player()}});
-                text(font, "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC     N MUSIC", 57, sh - 12, 9, kMuted, .6f);
+                if (button(font, actionRect, drawLabel.c_str(), true, view.currentPlayer == viewerPlayer && !view.gameOver && !view.drewThisTurn))
+                    submitAction({{"kind", "draw"}, {"player", viewerPlayer}});
+                if (view.drewThisTurn && view.currentPlayer == viewerPlayer && button(font, actionRect, "Pass turn  B", true, true))
+                    submitAction({{"kind", "pass"}, {"player", viewerPlayer}});
+                text(font, cpuMode ? "← → CHOOSE CARD     A PLAY     B DRAW / PASS     N MUSIC" : "← → CHOOSE CARD     A PLAY     B DRAW / PASS     Y MIC     N MUSIC", 57, sh - 12, 9, kMuted, .6f);
                 if (view.gameOver) {
                     Rectangle again{sw * .5f - 95, table.y + table.height * .47f, 190, 46};
                     if (button(font, again, "Back to lobby", true) || confirmPressed) leaveMatch();
                 }
             }
-            const std::string conn = match.peerConnected() ? "PEER-TO-PEER · ENCRYPTED" : match.status();
+            const std::string conn = cpuMode ? "LOCAL TABLE · VS CPU" : match.peerConnected() ? "PEER-TO-PEER · ENCRYPTED" : match.status();
             text(font, conn, 57, sh - 35, 9, kMuted, .6f);
             if (match.remoteVoice()) {
                 DrawCircle(sw - 67, 46, 4, Color{164, 222, 113, 255});

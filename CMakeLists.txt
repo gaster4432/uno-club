@@ -9,6 +9,7 @@ include(GNUInstallDirs)
 
 add_library(uno_core
   src/uno.cpp
+  src/cpu_player.cpp
   third_party/Gusabary_UNO/src/game/cards.cpp
 )
 target_include_directories(uno_core PUBLIC src third_party/Gusabary_UNO/src/game)

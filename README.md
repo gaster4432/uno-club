@@ -1,6 +1,6 @@
 # UNO Club — native C++ online UNO
 
-A two-player native desktop UNO game. **The game is not a browser game or WebAssembly game.** C++ owns the rules, card state, rendering, controller input, network client, and voice capture/playback. The Cloudflare Worker is a small matchmaking/signaling relay only.
+A two-player native desktop UNO game with online play and a local CPU opponent. **The game is not a browser game or WebAssembly game.** C++ owns the rules, card state, rendering, controller input, network client, and voice capture/playback. The Cloudflare Worker is a small matchmaking/signaling relay only.
 
 ## Stack
 
@@ -96,6 +96,7 @@ The TURN key token needs permission to generate TURN credentials. See [Cloudflar
 |---|---|---|
 | Move through hand | Left / Right arrows | D-pad or left stick |
 | Play selected card | Enter / click card | A (south face button) |
+| Play vs CPU (lobby) | Click “Play vs CPU” or Ctrl+C | X (west face button) in lobby |
 | Draw / pass | Space / click button | B (east face button) |
 | Call UNO | U / click button | X (west face button) |
 | Mute microphone | M / click mic icon | Y (north face button) |
@@ -107,7 +108,7 @@ Raylib’s standard gamepad mapping is used. This is intended to work with Xbox 
 
 ## Gameplay and networking notes
 
-- This first version is a two-player, peer-hosted match. Both clients run the C++ rules engine from the host’s match seed and replay validated actions over an ordered WebRTC DataChannel. The Worker never sees the deck or game state.
+- Online play is a two-player, peer-hosted match. Both clients run the C++ rules engine from the host’s match seed and replay validated actions over an ordered WebRTC DataChannel. The Worker never sees the deck or game state. Local CPU games run the same C++ engine on one machine (you are seat 0; `src/cpu_player.cpp` drives seat 1 with paced turns) and need no network connection.
 - The reused card-matching rules allow stacking +2/+4 draw cards. The UNO call is tracked/displayed, but the missed-UNO challenge/penalty is not implemented yet.
 - Because this is peer-to-peer rather than a trusted authoritative game server, a modified client can cheat; it is intended for casual play, not ranked/tournament play. The Worker queue is currently open; add authentication/rate limits before operating a public service. TURN API tokens stay on the Worker, but short-lived TURN credentials are intentionally handed to matched clients.
 - Each player must allow microphone access at the operating-system level. Mute is local. Headphones are recommended because native microphone/speaker audio is not echo-cancelled by this build; music pauses automatically while voice is live, and the small level meter by the mic icon shows local input (white) and opponent voice (green).
